@@ -80,6 +80,19 @@ namespace
         return path;
     }
 
+    // Returns the process to the working directory it held at the time this
+    // object was created, however its scope is left: a case that changes the
+    // directory would otherwise leave it altered for all subsequent cases.
+    struct WorkingDirectory
+    {
+        fs::path before = fs::current_path();
+        ~WorkingDirectory()
+        {
+            std::error_code ec;
+            fs::current_path(before, ec);
+        }
+    };
+
     // The sole response to a query, excluding the "Answer: " prefix.
     std::string answer_of(zelph::io::OutputCollector& collector, const zelph::console::Interactive& interactive, const std::string& query)
     {
@@ -2316,15 +2329,7 @@ TEST_CASE("blank nodes: the identity of a script file does not follow a working 
     // The process's directory is the sole element here that persists
     // beyond the case, so it returns to its original location
     // regardless of what occurs.
-    struct WorkingDirectory
-    {
-        fs::path before = fs::current_path();
-        ~WorkingDirectory()
-        {
-            std::error_code ec;
-            fs::current_path(before, ec);
-        }
-    } working_directory;
+    WorkingDirectory working_directory;
     fs::current_path(dir);
 
     zelph::io::OutputCollector  collector;
@@ -2403,7 +2408,16 @@ TEST_CASE("blank nodes: the file IRI of a script is made from its canonical path
     SUBCASE("a relative path and a path through \"..\" give the same text")
     {
         CHECK(zelph::platform::file_iri(dir / ".." / dir.filename() / file.filename()) == expected);
-        CHECK(zelph::platform::file_iri(fs::relative(file, fs::current_path())) == expected);
+
+        // A relative path starts at the working directory, and no relative
+        // path connects one drive to another: on GitHub's Windows runners the
+        // tests run on D: and the temporary directory lies on C:, hence
+        // fs::relative returns an empty path in that scenario. The file is
+        // therefore named from the temporary directory, just as if a user
+        // had switched into it.
+        WorkingDirectory working_directory;
+        fs::current_path(dir.parent_path());
+        CHECK(zelph::platform::file_iri(dir.filename() / file.filename()) == expected);
     }
 
     SUBCASE("a symbolic link gives the text of the file it leads to")
