@@ -32,6 +32,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 using namespace zelph::network;
@@ -119,6 +120,7 @@ void Zelph::Impl::reset_namespaces()
 
     std::unique_lock lock(_namespaces_mtx);
     _namespaces = std::move(table);
+    _namespaces_prepared.store(false, std::memory_order_relaxed);
 }
 
 void Zelph::Impl::enter_recorded_namespaces(std::vector<NamespaceRow> rows)
@@ -151,6 +153,42 @@ void Zelph::Impl::enter_recorded_namespaces(std::vector<NamespaceRow> rows)
 
 std::shared_ptr<const NamespaceTable> Zelph::namespace_table() const
 {
+    prepare_namespaces();
+    return _pImpl->namespaces();
+}
+
+void Zelph::set_namespace_preparation(std::function<bool()> prepare)
+{
+    _pImpl->_prepare_namespaces = std::move(prepare);
+    _pImpl->_preparing_thread   = std::this_thread::get_id();
+}
+
+void Zelph::prepare_namespaces() const
+{
+    Impl& impl = *_pImpl;
+    if (impl._namespaces_prepared.load(std::memory_order_relaxed)) return;
+    if (!impl._prepare_namespaces || std::this_thread::get_id() != impl._preparing_thread) return;
+
+    // Set before the call, ensuring that the rows the preparation registers
+    // and any IRI its module writes ask the table as it stands, rather than
+    // calling the preparation once more.
+    impl._namespaces_prepared.store(true, std::memory_order_relaxed);
+    bool prepared = false;
+    try
+    {
+        prepared = impl._prepare_namespaces();
+    }
+    catch (...)
+    {
+        impl._namespaces_prepared.store(false, std::memory_order_relaxed);
+        throw;
+    }
+    if (!prepared) impl._namespaces_prepared.store(false, std::memory_order_relaxed);
+}
+
+std::shared_ptr<const NamespaceTable> Zelph::table_for(const std::string_view iri) const
+{
+    if (!within_engine_namespace(iri)) prepare_namespaces();
     return _pImpl->namespaces();
 }
 
@@ -174,7 +212,7 @@ NamespaceTable::Mapping Zelph::map_through(const NamespaceTable& table, const st
 
 Zelph::IriName Zelph::map_iri(const std::string_view iri) const
 {
-    const auto                    table = _pImpl->namespaces();
+    const auto                    table = table_for(iri);
     std::string                   buffer;
     Node                          carrier = 0;
     const NamespaceTable::Mapping mapping = map_through(*table, iri, buffer, carrier);
@@ -192,7 +230,7 @@ Node Zelph::iri(const std::string_view iri)
 {
     require_absolute_iri(iri);
 
-    const auto                    table = _pImpl->namespaces();
+    const auto                    table = table_for(iri);
     std::string                   buffer;
     Node                          carrier = 0;
     const NamespaceTable::Mapping mapping = map_through(*table, iri, buffer, carrier);
@@ -231,7 +269,7 @@ Node Zelph::lookup_iri(const std::string_view iri, const bool note) const
 {
     if (!string::is_absolute_iri(iri)) return 0;
 
-    const auto                    table = _pImpl->namespaces();
+    const auto                    table = note ? table_for(iri) : _pImpl->namespaces();
     std::string                   buffer;
     Node                          carrier = 0;
     const NamespaceTable::Mapping mapping = map_through(*table, iri, buffer, carrier);
@@ -250,6 +288,9 @@ std::string Zelph::iri_of(const Node node) const
 {
     if (node_kind(node) != NodeKind::named || _core_names_by_node.count(node) != 0) return {};
 
+    // The IRI of a node depends on every row, so the question is not about
+    // a single IRI that could lie within the engine's namespace.
+    prepare_namespaces();
     const auto  table = _pImpl->namespaces();
     std::string best;
     const auto  consider = [&](std::string candidate)
@@ -315,7 +356,7 @@ void Zelph::check_iri_name(const std::string& name, const Node node) const
         throw std::runtime_error(refusal + "the namespace <" + std::string(engine_namespace()) + "> and its prefix \"zelph:\" belong to the engine, and no script, module or program introduces a name of its own there.");
 }
 
-void Zelph::refuse_displacing_row(const NamespaceTable& current, const NamespaceTable& next, const NamespaceRow& row) const
+std::vector<Zelph::SkippedRow> Zelph::displacing_rows(const NamespaceTable& current, const std::vector<NamespaceTable::Entry>& pending, std::vector<bool>& taken) const
 {
     // An IRI that a node within the network may possess, with the name
     // through which the node would have it.
@@ -324,128 +365,251 @@ void Zelph::refuse_displacing_row(const NamespaceTable& current, const Namespace
         std::string iri;
         std::string language;
         std::string name;
+        Node        node;
     };
     std::vector<Candidate> candidates;
 
-    // The two tables vary only in the row, so they map an IRI differently
-    // solely if it begins with the row's namespace. A node holds such an
-    // IRI as its name in the IRI language, or as a name in the language of
-    // a recorded row possessing a shorter namespace; a row through which
-    // no node was mapped gave the network none. The names are collected
-    // under their lock and judged without it, since judging involves
-    // looking up names. For a network lacking a name in the IRI language
-    // and lacking a recorded row above the namespace, no name is read
-    // here.
+    // The tables vary only in their pending rows, so they map an IRI
+    // differently only if it begins with the namespace of one of them. A
+    // node holds such an IRI as its name in the IRI language, or as a name in
+    // the language of a recorded row possessing a shorter namespace; a row
+    // through which no node was mapped gave the network none. The names are
+    // read once for all the pending rows, under their lock, and judged
+    // without it, since judging involves looking up names. For a network
+    // lacking a name in the IRI language and lacking a recorded row above
+    // one of the namespaces, no name is read here.
     {
+        // The local names of a recorded row situated beneath a new namespace
+        // begin with what the new namespace adds to the recorded one. When
+        // the pattern of the recorded row accepts no such local name, as
+        // occurs with rows from a single vocabulary, no name from its
+        // language is read for that namespace. The recorded rows are grouped
+        // by their language, whose names are read only once.
+        struct Beneath
+        {
+            const NamespaceRow*      recorded;
+            std::vector<std::string> beginnings;
+        };
+        std::vector<std::pair<std::string_view, std::vector<Beneath>>> languages;
+        for (const NamespaceTable::Entry& entry : current.rows())
+        {
+            if (!entry.state->recorded.load(std::memory_order_relaxed)) continue;
+
+            const NamespaceRow& recorded = entry.row;
+            Beneath             beneath{&recorded, {}};
+            for (const NamespaceTable::Entry& row : pending)
+            {
+                const std::string& iri_namespace = row.row.iri_namespace;
+                if (recorded.iri_namespace.size() >= iri_namespace.size() || !iri_namespace.starts_with(recorded.iri_namespace)) continue;
+
+                const std::string_view added = std::string_view(iri_namespace).substr(recorded.iri_namespace.size());
+                if (entry.state->compiled.matches_beginning(added)) beneath.beginnings.push_back(recorded.name_prefix + std::string(added));
+            }
+            if (beneath.beginnings.empty()) continue;
+
+            auto language = std::find_if(languages.begin(), languages.end(), [&](const auto& known)
+                                         { return known.first == recorded.language; });
+            if (language == languages.end()) language = languages.insert(languages.end(), {recorded.language, {}});
+            language->second.push_back(std::move(beneath));
+        }
+
         std::shared_lock lock(_pImpl->_mtx_node_of_name);
 
         if (const auto names = _pImpl->_node_of_name.find(std::string(string::iri_language)); names != _pImpl->_node_of_name.end())
             for (const auto& [name, node] : names->second)
-                if (name.starts_with(row.iri_namespace)) candidates.push_back({std::string(name), std::string(string::iri_language), std::string(name)});
+                for (const NamespaceTable::Entry& row : pending)
+                    if (name.starts_with(row.row.iri_namespace))
+                    {
+                        candidates.push_back({std::string(name), std::string(string::iri_language), std::string(name), node});
+                        break;
+                    }
 
-        for (const NamespaceTable::Entry& entry : current.rows())
+        for (const auto& [language, rows] : languages)
         {
-            const NamespaceRow& recorded = entry.row;
-            if (!entry.state->recorded.load(std::memory_order_relaxed)) continue;
-            if (recorded.iri_namespace.size() >= row.iri_namespace.size() || !row.iri_namespace.starts_with(recorded.iri_namespace)) continue;
-
-            // The local names of the recorded row that lie under the new
-            // namespace begin with what the new namespace adds to the
-            // recorded one. When the pattern of the recorded row accepts
-            // no such local name, as occurs with rows from a single
-            // vocabulary that are registered one after the other, no name
-            // from its language is read.
-            const std::string_view beneath = std::string_view(row.iri_namespace).substr(recorded.iri_namespace.size());
-            if (!entry.state->compiled.matches_beginning(beneath)) continue;
-
-            const auto names = _pImpl->_node_of_name.find(recorded.language);
+            const auto names = _pImpl->_node_of_name.find(std::string(language));
             if (names == _pImpl->_node_of_name.end()) continue;
 
-            const std::string beginning = recorded.name_prefix + std::string(beneath);
             for (const auto& [name, node] : names->second)
-                if (name.starts_with(beginning)) candidates.push_back({recorded.iri_namespace + std::string(name.substr(recorded.name_prefix.size())), recorded.language, std::string(name)});
+                for (const Beneath& beneath : rows)
+                    if (std::any_of(beneath.beginnings.begin(), beneath.beginnings.end(), [&](const std::string& beginning)
+                                    { return name.starts_with(beginning); }))
+                        candidates.push_back({beneath.recorded->iri_namespace + std::string(name.substr(beneath.recorded->name_prefix.size())), std::string(language), std::string(name), node});
         }
     }
 
-    std::size_t      displaced = 0;
-    const Candidate* first     = nullptr;
-    std::string      first_language;
-    std::string      first_name;
-    for (const Candidate& candidate : candidates)
-    {
-        // The IRI is associated with a node only when the active table
-        // maps it to the name that the node carries.
+    // The IRI is associated with a node only when the active table maps it
+    // to the name that the node carries.
+    std::erase_if(candidates, [&](const Candidate& candidate)
+                  {
         std::string                   buffer;
         Node                          carrier = 0;
         const NamespaceTable::Mapping before  = map_through(current, candidate.iri, buffer, carrier);
-        if (before.language != candidate.language || before.name != candidate.name) continue;
+        return before.language != candidate.language || before.name != candidate.name; });
 
-        std::string                   next_buffer;
-        const NamespaceTable::Mapping after = map_through(next, candidate.iri, next_buffer, carrier);
-        if (after.language == before.language && after.name == before.name) continue;
+    // A pending row maps an IRI onto another name when it is the row with
+    // the longest namespace that the IRI begins with in the table holding
+    // the taken rows. Such a row is left out, following which a shorter
+    // pending row may map the same IRI and is judged in the next round,
+    // until a round leaves out nothing.
+    taken.assign(pending.size(), true);
+    NamespaceTable next = current;
+    for (bool again = true; again;)
+    {
+        again = false;
 
-        ++displaced;
-        if (first == nullptr || candidate.iri < first->iri)
+        next = current;
+        for (std::size_t index = 0; index < pending.size(); ++index)
+            if (taken[index]) next = next.with_row(pending[index]);
+
+        std::vector<bool> displacing(pending.size(), false);
+        for (const Candidate& candidate : candidates)
         {
-            first          = &candidate;
-            first_language = after.language;
-            first_name     = after.name;
+            std::string                   buffer;
+            Node                          carrier = 0;
+            const NamespaceTable::Mapping after   = map_through(next, candidate.iri, buffer, carrier);
+            if (after.language == candidate.language && after.name == candidate.name) continue;
+
+            std::size_t row = pending.size();
+            for (std::size_t index = 0; index < pending.size(); ++index)
+                if (taken[index] && candidate.iri.starts_with(pending[index].row.iri_namespace)
+                    && (row == pending.size() || pending[index].row.iri_namespace.size() > pending[row].row.iri_namespace.size()))
+                    row = index;
+            if (row != pending.size()) displacing[row] = true;
+        }
+
+        for (std::size_t index = 0; index < pending.size(); ++index)
+        {
+            if (!displacing[index]) continue;
+            taken[index] = false;
+            again        = true;
         }
     }
-    if (displaced == 0) return;
 
-    const auto named = [](const std::string& language, const std::string& name)
+    // A row left out stands against every node whose IRI it would map onto
+    // another name within the table that holds the rows taken, just as a single
+    // row stands against the network (register_namespace). A round charges an
+    // IRI exclusively to the longest row, so the nodes of a shorter row are
+    // counted here, among them those of a longer row left out as well.
+    std::vector<SkippedRow> skipped;
+    for (std::size_t index = 0; index < pending.size(); ++index)
     {
-        return language == string::iri_language ? "the name of the IRI itself in the language \"" + language + "\"" : "the name \"" + name + "\" in the language \"" + language + "\"";
-    };
-    throw std::runtime_error("The row for the namespace \"" + row.iri_namespace + "\" (" + described(row) + ") is not registered: this network holds "
-                             + (displaced == 1 ? "a node whose IRI" : std::to_string(displaced) + " nodes whose IRIs") + " the row would map onto another name. "
-                             + (displaced == 1 ? "It is" : "The first of them is") + " <" + first->iri + ">, which carries " + named(first->language, first->name) + " and would get "
-                             + named(first_language, first_name)
-                             + ". A row has to be registered before the first IRI of its namespace reaches the network: a script that uses the rows of a module imports it first, as in \".import rdf\" at its beginning.");
+        if (taken[index]) continue;
+
+        const NamespaceTable with = next.with_row(pending[index]);
+        SkippedRow           row;
+        row.row = pending[index].row;
+        for (const Candidate& candidate : candidates)
+        {
+            if (!candidate.iri.starts_with(row.row.iri_namespace)) continue;
+
+            std::string                   buffer;
+            Node                          carrier = 0;
+            const NamespaceTable::Mapping after   = map_through(with, candidate.iri, buffer, carrier);
+            if (after.language == candidate.language && after.name == candidate.name) continue;
+
+            if (++row.nodes == 1 || candidate.iri < row.first_iri)
+            {
+                row.first            = candidate.node;
+                row.first_iri        = candidate.iri;
+                row.carried_language = candidate.language;
+                row.carried_name     = candidate.name;
+                row.mapped_language  = std::string(after.language);
+                row.mapped_name      = std::string(after.name);
+            }
+        }
+        skipped.push_back(std::move(row));
+    }
+    return skipped;
 }
 
 void Zelph::register_namespace(NamespaceRow row)
 {
-    const NamespaceTable::Entry entry = NamespaceTable::make_entry(std::move(row));
+    std::vector<NamespaceRow> rows;
+    rows.push_back(std::move(row));
+    const std::vector<SkippedRow> skipped = register_namespaces(std::move(rows));
+    if (skipped.empty()) return;
 
-    if (within_engine_namespace(entry.row.iri_namespace))
+    const SkippedRow& refused = skipped.front();
+    const auto        named   = [](const std::string& language, const std::string& name)
     {
-        if (entry.row == engine_row()) return;
-        if (entry.row.iri_namespace == engine_namespace())
-            throw std::invalid_argument("The namespace \"" + entry.row.iri_namespace + "\" holds the engine's own vocabulary, and its row cannot be replaced.");
-        throw std::invalid_argument("The namespace \"" + entry.row.iri_namespace + "\" lies within \"" + std::string(engine_namespace())
-                                    + "\", which holds the engine's own vocabulary, and no row is registered within it.");
+        return language == string::iri_language ? "the name of the IRI itself in the language \"" + language + "\"" : "the name \"" + name + "\" in the language \"" + language + "\"";
+    };
+    throw std::runtime_error("The row for the namespace \"" + refused.row.iri_namespace + "\" (" + described(refused.row) + ") is not registered: this network holds "
+                             + (refused.nodes == 1 ? "a node whose IRI" : std::to_string(refused.nodes) + " nodes whose IRIs") + " the row would map onto another name. "
+                             + (refused.nodes == 1 ? "It is" : "The first of them is") + " <" + refused.first_iri + ">, which carries " + named(refused.carried_language, refused.carried_name)
+                             + " and would get " + named(refused.mapped_language, refused.mapped_name)
+                             + ". A row has to be registered before the first IRI of its namespace reaches the network: the rows of the module rdf come before the first IRI of a network, "
+                               "and a module with rows of its own is imported before the first IRI of its namespaces. Given a list of rows, zelph/namespace leaves out such a row and returns it.");
+}
+
+std::vector<Zelph::SkippedRow> Zelph::register_namespaces(std::vector<NamespaceRow> rows)
+{
+    std::vector<NamespaceTable::Entry> entries;
+    entries.reserve(rows.size());
+    for (NamespaceRow& row : rows)
+    {
+        NamespaceTable::Entry entry = NamespaceTable::make_entry(std::move(row));
+
+        if (within_engine_namespace(entry.row.iri_namespace))
+        {
+            if (entry.row == engine_row()) continue;
+            if (entry.row.iri_namespace == engine_namespace())
+                throw std::invalid_argument("The namespace \"" + entry.row.iri_namespace + "\" holds the engine's own vocabulary, and its row cannot be replaced.");
+            throw std::invalid_argument("The namespace \"" + entry.row.iri_namespace + "\" lies within \"" + std::string(engine_namespace())
+                                        + "\", which holds the engine's own vocabulary, and no row is registered within it.");
+        }
+
+        for (const NamespaceTable::Entry& earlier : entries)
+            if (earlier.row.iri_namespace == entry.row.iri_namespace)
+                throw std::invalid_argument("The list holds two rows for the namespace \"" + entry.row.iri_namespace + "\", which has one row in the namespace table.");
+
+        entries.push_back(std::move(entry));
     }
+    if (entries.empty()) return {};
+
+    // The session's rows come first, so that a row given here takes the
+    // place of an unused one among them, rather than the reverse.
+    prepare_namespaces();
 
     // The names of the network are read without holding the table's lock,
     // ensuring the two locks are never held together. If another
-    // registration has replaced the table in the meantime, the row is
+    // registration has replaced the table in the meantime, the rows are
     // judged once more against the new table.
     for (;;)
     {
         const std::shared_ptr<const NamespaceTable> table = _pImpl->namespaces();
-        if (const std::size_t at = table->find(entry.row.iri_namespace); at != NamespaceTable::no_row)
+
+        std::vector<NamespaceTable::Entry> pending;
+        for (const NamespaceTable::Entry& entry : entries)
         {
-            const NamespaceTable::Entry& existing = table->rows()[at];
-            if (existing.row == entry.row) return;
-
-            if (existing.state->recorded.load(std::memory_order_relaxed))
+            if (const std::size_t at = table->find(entry.row.iri_namespace); at != NamespaceTable::no_row)
             {
-                if (existing.state->conflict_noted.exchange(true, std::memory_order_relaxed)) return;
-                out_stream() << "Note: nodes of this network were mapped through the row that it holds for the namespace '" << existing.row.iri_namespace << "' (" << described(existing.row)
-                             << "). That row stays in force, so that an IRI keeps naming the node it named, and the row registered now (" << described(entry.row) << ") is not taken." << std::endl;
-                return;
-            }
-        }
+                const NamespaceTable::Entry& existing = table->rows()[at];
+                if (existing.row == entry.row) continue;
 
-        auto next = std::make_shared<const NamespaceTable>(table->with_row(entry));
-        refuse_displacing_row(*table, *next, entry.row);
+                if (existing.state->recorded.load(std::memory_order_relaxed))
+                {
+                    if (!existing.state->conflict_noted.exchange(true, std::memory_order_relaxed))
+                        out_stream() << "Note: nodes of this network were mapped through the row that it holds for the namespace '" << existing.row.iri_namespace << "' (" << described(existing.row)
+                                     << "). That row stays in force, so that an IRI keeps naming the node it named, and the row registered now (" << described(entry.row) << ") is not taken." << std::endl;
+                    continue;
+                }
+            }
+            pending.push_back(entry);
+        }
+        if (pending.empty()) return {};
+
+        std::vector<bool>       taken;
+        std::vector<SkippedRow> skipped = displacing_rows(*table, pending, taken);
+        NamespaceTable          next    = *table;
+        for (std::size_t index = 0; index < pending.size(); ++index)
+            if (taken[index]) next = next.with_row(pending[index]);
+        auto installed = std::make_shared<const NamespaceTable>(std::move(next));
 
         std::unique_lock lock(_pImpl->_namespaces_mtx);
         if (_pImpl->_namespaces != table) continue;
-        _pImpl->_namespaces = std::move(next);
-        return;
+        _pImpl->_namespaces = std::move(installed);
+        return skipped;
     }
 }
 

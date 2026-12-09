@@ -27,7 +27,7 @@ The syntax is taken from the suffix of the source, compression included:
 
 Each may be followed by `.gz`, `.bz2`, or `.zst`. A source lacking such a suffix, a pipe for example, specifies its syntax using `format=nt`, `nq`, `ttl`, `trig`, or `jsonld`.
 
-The command brings in the module `rdf` if the session has not already done so, since the [namespace table](iris.md#the-namespace-table) decides which node an IRI is and must be the same for every import.
+The command reaches the module `rdf` in the same manner as any IRI: before its reader maps the first IRI of a network, the session imports the module on the engine’s thread ([What a Network Records](iris.md#what-a-network-records)), and the reader’s threads then map through the table as it stands. The [namespace table](iris.md#the-namespace-table) decides which node an IRI is and must be the same for every import.
 
 The identical import is accessible via `(zelph/import-rdf source options)` in Janet, as `zelph_import_rdf` with an options structure in C, and as `Engine::import_rdf` in Rust. Turtle text embedded within a script is read by the same reader through the [`turtle` block](notation.md#the-turtle-block).
 

@@ -2408,6 +2408,61 @@ TEST_CASE("capi: on another thread the node of an IRI is found only when the gra
     CHECK(iri == "http://example.org/known");
 }
 
+// A host maps an IRI of Wikidata onto the item that a network built from the
+// JSON dump holds, as a script does: the first call on the engine's thread
+// that asks the namespace table about an IRI imports the module rdf, whose
+// rows map that IRI onto the id. A call on a different thread never imports
+// the module and reads the table as it stands, so a host that looks IRIs up
+// from other threads lets the engine's thread ask first.
+TEST_CASE("capi: the first IRI on the engine's thread brings the rows of rdf, and another thread does not")
+{
+    Engine     engine;
+    zelph_node item = 0;
+    REQUIRE(zelph_resolve(engine, "Q42", "wikidata", &item) == ZELPH_OK);
+
+    zelph_node      found  = 0;
+    const OffThread before = off_thread([&]
+                                        { return zelph_iri(engine, "http://www.wikidata.org/entity/Q42", &found); });
+    CHECK(before.status == ZELPH_RUNTIME_ERROR);
+    CHECK(found == 0);
+
+    zelph_node mapped = 0;
+    REQUIRE(zelph_iri(engine, "http://www.wikidata.org/entity/Q42", &mapped) == ZELPH_OK);
+    CHECK(mapped == item);
+
+    const OffThread after = off_thread([&]
+                                       { return zelph_iri(engine, "http://www.wikidata.org/entity/Q42", &found); });
+    CHECK(after.status == ZELPH_OK);
+    CHECK(found == item);
+}
+
+// The page on the C ABI names the call with which a host has the engine's
+// thread import rdf before it looks IRIs up from other threads: zelph_iri
+// with an IRI outside the engine's namespace, any IRI the host uses. Behind
+// it, another thread maps an IRI of Wikidata through the rows of rdf,
+// although the call named none. An IRI within the engine's namespace imports
+// nothing, so the page does not name every call of zelph_iri.
+TEST_CASE("capi: zelph_iri with an IRI outside the engine's namespace imports rdf, as the page on the C ABI says")
+{
+    Engine     engine;
+    zelph_node item = 0;
+    REQUIRE(zelph_resolve(engine, "Q42", "wikidata", &item) == ZELPH_OK);
+
+    zelph_node found      = 0;
+    zelph_node comparison = 0;
+    REQUIRE(zelph_iri(engine, "https://zelph.org/ns#lt", &comparison) == ZELPH_OK);
+    const OffThread before = off_thread([&]
+                                        { return zelph_iri(engine, "http://www.wikidata.org/entity/Q42", &found); });
+    CHECK(before.status == ZELPH_RUNTIME_ERROR);
+
+    zelph_node own = 0;
+    REQUIRE(zelph_iri(engine, "http://example.org/thing", &own) == ZELPH_OK);
+    const OffThread after = off_thread([&]
+                                       { return zelph_iri(engine, "http://www.wikidata.org/entity/Q42", &found); });
+    CHECK(after.status == ZELPH_OK);
+    CHECK(found == item);
+}
+
 TEST_CASE("capi: on another thread the empty name gets the error the engine's thread gives")
 {
     // No node may hold the empty name, thus the call constitutes an error on

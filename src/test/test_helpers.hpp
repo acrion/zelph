@@ -32,13 +32,71 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "string/node_to_string.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace zelph::test
 {
+    // Sets environment variables for the scope of a single test and reinstates
+    // their prior values afterwards.
+    class ScopedEnvironment
+    {
+    public:
+        explicit ScopedEnvironment(const std::vector<std::pair<std::string, std::string>>& values)
+        {
+            for (const auto& [name, value] : values)
+            {
+                const char* before = std::getenv(name.c_str());
+                _before.emplace_back(name, before == nullptr ? std::nullopt : std::optional<std::string>(before));
+                set(name, value);
+            }
+        }
+        ~ScopedEnvironment()
+        {
+            for (const auto& [name, before] : _before)
+                set(name, before);
+        }
+        ScopedEnvironment(const ScopedEnvironment&)            = delete;
+        ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+    private:
+        // Assigns a value to a variable, or removes it. The C runtime on
+        // Windows removes a variable when it is given the empty value.
+        static void set(const std::string& name, const std::optional<std::string>& value)
+        {
+#if defined(_WIN32)
+            _putenv_s(name.c_str(), value ? value->c_str() : "");
+#else
+            if (value)
+                setenv(name.c_str(), value->c_str(), 1);
+            else
+                unsetenv(name.c_str());
+#endif
+        }
+
+        std::vector<std::pair<std::string, std::optional<std::string>>> _before;
+    };
+
+    // Returns the process to the working directory it held at the time this
+    // object was created, however its scope is left: a case that changes the
+    // directory would otherwise leave it altered for all subsequent cases.
+    struct WorkingDirectory
+    {
+        std::filesystem::path before = std::filesystem::current_path();
+        ~WorkingDirectory()
+        {
+            std::error_code ec;
+            std::filesystem::current_path(before, ec);
+        }
+    };
+
     // Collapse runs of whitespace to a single space, trim leading/trailing.
     inline std::string normalize(const std::string& s)
     {

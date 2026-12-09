@@ -28,7 +28,7 @@
 //! holds it for its whole body. That is a property of the thing under test,
 //! not a workaround: an engine is a process-wide resource.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
 use zelph::{Activation, Channel, Engine, ErrorKind, Kind, Node};
 
@@ -43,7 +43,14 @@ fn engine_lock() -> MutexGuard<'static, ()> {
 
 /// An engine that says nothing. `.load` and `.save` report progress, and a
 /// test run that prints it is unreadable.
+///
+/// The first IRI of a network imports the module `rdf` from the standard
+/// library. A test program of this crate has no `stdlib` beside its
+/// executable, so it finds the library of this checkout via
+/// `ZELPH_STDLIB`, which is set once.
 fn silent_engine() -> Engine {
+    static STDLIB: Once = Once::new();
+    STDLIB.call_once(|| std::env::set_var("ZELPH_STDLIB", concat!(env!("CARGO_MANIFEST_DIR"), "/../../stdlib")));
     Engine::with_output(|_, _, _| {}).expect("engine")
 }
 
@@ -150,6 +157,14 @@ fn an_iri_is_the_node_the_namespace_table_maps_it_onto() {
 
     let alice = z.iri("http://example.org/alice").unwrap();
     assert_eq!(alice, z.iri("http://example.org/alice").unwrap());
+
+    // The first IRI brought the rows of the module `rdf`, just as it does
+    // within a script: an IRI of Wikidata is the item that a network built
+    // from the JSON dump names by its id.
+    assert_eq!(
+        z.iri("http://www.wikidata.org/entity/Q42").unwrap(),
+        z.resolve_in("Q42", "wikidata").unwrap()
+    );
     assert_eq!(alice, z.resolve_in("http://example.org/alice", "<iri>").unwrap());
     assert_eq!(z.kind(alice).unwrap(), Kind::Named);
     assert_eq!(

@@ -492,3 +492,8 @@ std::size_t console::CommandExecutor::import_file(const std::string& file, const
 {
     return _pImpl->import_file(file, args, role, lines_done);
 }
+
+bool console::CommandExecutor::import_rdf()
+{
+    return _pImpl->import_rdf();
+}

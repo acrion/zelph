@@ -653,6 +653,15 @@ namespace zelph::network
         // lines of a script named on the command line are the session's own
         // and do anchor the filter (see ScriptRole in repl_state.hpp).
         void suppress_input_capture(bool on);
+        // Hold the capture of the line currently being read while a module is
+        // imported in its middle (CommandExecutor::import_rdf), and resume it
+        // afterwards: what the line captured before the import remains with
+        // it, and nothing the module creates is captured.
+        // suppress_input_capture would discard the line's capture, just as it
+        // does for the line of an `.import`. hold_input_capture returns what
+        // resume_input_capture receives.
+        bool hold_input_capture();
+        void resume_input_capture(bool capturing);
         // Reset the accumulated focus anchors (mode switch; .new gets a fresh Reasoning instance anyway).
         void clear_input_focus();
 

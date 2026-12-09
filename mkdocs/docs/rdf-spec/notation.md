@@ -70,7 +70,7 @@ Answer: <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://exa
 
 - Such a text must be a valid absolute IRI according to the grammar of Turtle’s `IRIREF`, supporting only the `\u` and `\U` escapes; otherwise, the line is a syntax error. There is no relative IRI in a script line and no base.
 - **Everything else within angle brackets keeps its meaning.** `<a b c>` containing blanks is a node list. `<foo>` lacking a scheme remains the compact character list it is today, as does `<"v"@en>`.
-- `<wd:Q42>` is the IRI with the scheme `wd`, as Turtle reads it. It is not the item: the item is `Q42` under `.lang wikidata`; with the rows of the module `rdf` it is also `<http://www.wikidata.org/entity/Q42>`, or `wd:Q42` after a prefix declaration.
+- `<wd:Q42>` is the IRI with the scheme `wd`, as Turtle reads it. It is not the item: the item is `Q42` under `.lang wikidata`, and it is also `<http://www.wikidata.org/entity/Q42>` via the rows of the module `rdf`, which the session imports before the first IRI of a network ([What a Network Records](iris.md#what-a-network-records)), or `wd:Q42` after a prefix declaration.
 - A transitive path marker may appear after an IRI just as it may follow a name: `X <http://example.org/partOf>⁺ Y` and `X wdt:P279∗ Y`.
 
 This form is implemented, and so is the error: a text that begins like an IRI but is none is named in the message and never read as a list of its characters:

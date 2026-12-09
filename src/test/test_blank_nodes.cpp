@@ -80,19 +80,6 @@ namespace
         return path;
     }
 
-    // Returns the process to the working directory it held at the time this
-    // object was created, however its scope is left: a case that changes the
-    // directory would otherwise leave it altered for all subsequent cases.
-    struct WorkingDirectory
-    {
-        fs::path before = fs::current_path();
-        ~WorkingDirectory()
-        {
-            std::error_code ec;
-            fs::current_path(before, ec);
-        }
-    };
-
     // The sole response to a query, excluding the "Answer: " prefix.
     std::string answer_of(zelph::io::OutputCollector& collector, const zelph::console::Interactive& interactive, const std::string& query)
     {

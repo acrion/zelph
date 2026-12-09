@@ -32,6 +32,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <janet.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -919,18 +920,67 @@ namespace zelph
     // (zelph/namespace namespace language name-prefix pattern): registers
     // a row within the namespace table (Zelph::register_namespace). The
     // four parts are text, and the registration does not generate a node.
+    // (zelph/namespace rows) registers the rows of a list, each a list of
+    // the four parts, together (Zelph::register_namespaces), and returns the
+    // rows it leaves out, each as a struct of its parts along with the number
+    // of nodes it would have renamed and the IRI of the first of them.
     Janet ScriptEngine::Impl::janet_cfun_zelph_namespace(int32_t argc, Janet* argv)
     {
-        janet_fixarity(argc, 4);
+        if (argc != 1) janet_fixarity(argc, 4);
         if (!s_instance) return janet_wrap_nil();
         if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/namespace", argc, argv, true);
 
         require_main_thread("zelph/namespace");
 
-        s_instance->_n->register_namespace({std::string(janet_text(argv, 0)), std::string(janet_text(argv, 1)), std::string(janet_text(argv, 2)), std::string(janet_text(argv, 3))});
+        Janet res = janet_wrap_nil();
+        if (argc == 4)
+            s_instance->_n->register_namespace({std::string(janet_text(argv, 0)), std::string(janet_text(argv, 1)), std::string(janet_text(argv, 2)), std::string(janet_text(argv, 3))});
+        else
+        {
+            // Read without the panicking getters of Janet, whose jump would
+            // pass over the rows read up to this point.
+            const Janet* items = nullptr;
+            int32_t      count = 0;
+            if (!janet_indexed_view(argv[0], &items, &count))
+                throw std::invalid_argument("zelph/namespace: a single argument is a list of rows, each a list of four texts: namespace, language, name prefix and pattern.");
 
-        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/namespace", argc, argv, false, janet_wrap_nil());
-        return janet_wrap_nil();
+            const auto text = [](const Janet part)
+            {
+                const uint8_t* const bytes = janet_unwrap_string(part);
+                return std::string(reinterpret_cast<const char*>(bytes), static_cast<std::size_t>(janet_string_length(bytes)));
+            };
+            std::vector<network::NamespaceRow> rows;
+            rows.reserve(static_cast<std::size_t>(count));
+            for (int32_t i = 0; i < count; ++i)
+            {
+                const Janet* parts = nullptr;
+                int32_t      size  = 0;
+                if (!janet_indexed_view(items[i], &parts, &size) || size != 4 || !std::all_of(parts, parts + size, [](const Janet part)
+                                                                                              { return janet_checktype(part, JANET_STRING); }))
+                    throw std::invalid_argument("zelph/namespace: row " + std::to_string(i) + " of the list is not a list of four texts: namespace, language, name prefix and pattern.");
+                rows.push_back({text(parts[0]), text(parts[1]), text(parts[2]), text(parts[3])});
+            }
+
+            const std::vector<network::Zelph::SkippedRow> skipped  = s_instance->_n->register_namespaces(std::move(rows));
+            Janet* const                                  left_out = janet_tuple_begin(static_cast<int32_t>(skipped.size()));
+            const auto                                    string   = [](const std::string& part)
+            { return janet_stringv(reinterpret_cast<const uint8_t*>(part.data()), static_cast<int32_t>(part.size())); };
+            for (std::size_t i = 0; i < skipped.size(); ++i)
+            {
+                JanetKV* const entry = janet_struct_begin(6);
+                janet_struct_put(entry, janet_ckeywordv("namespace"), string(skipped[i].row.iri_namespace));
+                janet_struct_put(entry, janet_ckeywordv("language"), string(skipped[i].row.language));
+                janet_struct_put(entry, janet_ckeywordv("name-prefix"), string(skipped[i].row.name_prefix));
+                janet_struct_put(entry, janet_ckeywordv("pattern"), string(skipped[i].row.pattern));
+                janet_struct_put(entry, janet_ckeywordv("count"), janet_wrap_number(static_cast<double>(skipped[i].nodes)));
+                janet_struct_put(entry, janet_ckeywordv("first"), string(skipped[i].first_iri));
+                left_out[i] = janet_wrap_struct(janet_struct_end(entry));
+            }
+            res = janet_wrap_tuple(janet_tuple_end(left_out));
+        }
+
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/namespace", argc, argv, false, res);
+        return res;
     }
 
     // (zelph/prefix prefix iri): declares a prefix for the document

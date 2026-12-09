@@ -258,7 +258,11 @@ impl Engine {
     /// that row names in its language: with the rows registered by the
     /// module `rdf`, `http://www.wikidata.org/entity/Q42` is the node named
     /// `Q42` in `wikidata`. Every other IRI is the node named by the full
-    /// IRI in the language `<iri>`. An IRI never is a core node, and an IRI
+    /// IRI in the language `<iri>`. The first call with an IRI outside
+    /// `https://zelph.org/ns#` imports the module `rdf` from the standard
+    /// library, which a program that uses IRIs makes reachable: as the
+    /// directory `stdlib` beside its executable, or through `ZELPH_STDLIB`.
+    /// An IRI never is a core node, and an IRI
     /// from the namespace `https://zelph.org/ns#`, which belongs to the
     /// engine, is either a name within the engine's vocabulary or is
     /// refused.

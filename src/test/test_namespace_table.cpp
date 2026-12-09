@@ -43,6 +43,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace zelph::test;
@@ -138,6 +139,22 @@ namespace
     fs::path temp_file(const std::string& name)
     {
         return fs::temp_directory_path() / ("zelph_namespace_table_" + name);
+    }
+
+    // The graph of a session whose namespace table holds the engine's row and
+    // the rows a case registers, and nothing else. The cases that use it hold
+    // the engine's rules for the rows it is given, and those rules are the
+    // engine's own, as an engine without a session has them: a C++ program that
+    // uses Zelph directly sets no preparation of the table, which a session
+    // always sets (Zelph::set_namespace_preparation), and its table holds only
+    // what the program registers. With the preparation switched off here, the
+    // table remains in that state, and the rows of the module rdf do not stand
+    // among those of the case.
+    Zelph* without_preparation(const zelph::console::Interactive& interactive)
+    {
+        Zelph* const graph = interactive.graph();
+        graph->set_namespace_preparation({});
+        return graph;
     }
 }
 
@@ -1622,6 +1639,227 @@ TEST_CASE("namespace table: iri_of leaves out an IRI that a row with a longer na
     CHECK(graph->iri_of(b) == "http://e.org/a/b");
 }
 
+// The engine calls the session's preparation of the namespace table, in
+// which the session imports the module rdf, before the table is first asked
+// about an IRI. An IRI from the engine's own namespace, which a session
+// that compares numbers writes as zelph:lt, needs no row from a module, and
+// a session without RDF must not import one for it; neither does a text
+// that is not an IRI, nor printing, which asks the table whether a name
+// starting with a prefix would read back as its node. The preparation
+// executes once per network, regardless of how many IRIs follow.
+TEST_CASE("namespace table: the preparation runs once, before the first question about an IRI outside the engine's namespace")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    int                         calls = 0;
+    graph->set_namespace_preparation([&calls]
+                                     {
+        ++calls;
+        return true; });
+
+    graph->iri("https://zelph.org/ns#lt");
+    CHECK(graph->find_iri("https://zelph.org/ns#lt") != 0);
+    CHECK(graph->map_iri("https://zelph.org/ns#ge").name == "zelph:ge");
+    CHECK(graph->find_iri("alice") == 0);
+    const Node quoted = graph->node("rdf:type", "en");
+    CHECK(graph->prefix_misreads("rdf:type", quoted));
+    CHECK(calls == 0);
+
+    CHECK(graph->find_iri("http://example.org/alice") == 0);
+    CHECK(calls == 1);
+    graph->iri("http://example.org/bob");
+    graph->map_iri("http://example.org/carol");
+    CHECK(calls == 1);
+}
+
+// Every path to the table goes through the single point where preparation
+// occurs: a statement and a command reach the table via iri() and
+// find_iri(), .name via map_iri(), a name in the IRI language via its
+// guard, zelph/iri-of via iri_of(), a module through the registration of a
+// row, and a reader of many IRIs via namespace_table(). A path that
+// bypassed this point would map an IRI through a table lacking the rows of
+// rdf if it came first, and the same IRI would designate a different node
+// than in a session where a different path came first. A row is also
+// prepared for, so that the rows of the session precede it and it takes
+// the place of one of them rather than relinquishing it.
+TEST_CASE("namespace table: every question to the table, and every registration, prepares it")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    const Node                  plain = graph->node("plain", "en");
+    int                         calls = 0;
+    graph->set_namespace_preparation([&calls]
+                                     {
+        ++calls;
+        return true; });
+
+    SUBCASE("iri")
+    {
+        graph->iri("http://example.org/a");
+    }
+    SUBCASE("find_iri")
+    {
+        graph->find_iri("http://example.org/a");
+    }
+    SUBCASE("map_iri")
+    {
+        graph->map_iri("http://example.org/a");
+    }
+    SUBCASE("iri_of")
+    {
+        graph->iri_of(plain);
+    }
+    SUBCASE("the guard of the IRI language")
+    {
+        graph->node("http://example.org/a", iri_language);
+    }
+    SUBCASE("register_namespace")
+    {
+        graph->register_namespace(example_row);
+    }
+    SUBCASE("register_namespaces")
+    {
+        graph->register_namespaces({example_row});
+    }
+    SUBCASE("namespace_table")
+    {
+        graph->namespace_table();
+    }
+    CHECK(calls == 1);
+}
+
+// The rows registered during preparation belong to the network for which
+// they were registered. A load sets the table to the engine's row along
+// with the rows from its file, so the next question prepares the table of
+// the loaded network once more; .new also prepares a new one, as it creates
+// a distinct engine.
+TEST_CASE("namespace table: a load prepares the table again")
+{
+    const fs::path              file = temp_file("prepared.bin");
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    int                         calls = 0;
+    graph->set_namespace_preparation([&calls]
+                                     {
+        ++calls;
+        return true; });
+
+    graph->iri("http://example.org/a");
+    interactive.process(".save \"" + file.string() + "\"");
+    interactive.process(".load \"" + file.string() + "\"");
+    fs::remove(file);
+    CHECK(calls == 1);
+
+    graph->iri("http://example.org/a");
+    CHECK(calls == 2);
+}
+
+// The session imports a module on the engine's thread, where the graph is
+// written and its Janet code runs. A host that looks an IRI up from a
+// different thread gets the table as it currently stands, and the engine's
+// thread continues to prepare it at its own first question.
+TEST_CASE("namespace table: another thread never prepares the table and reads it as it stands")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    int                         calls = 0;
+    graph->set_namespace_preparation([&calls]
+                                     {
+        ++calls;
+        return true; });
+
+    Node found = 1;
+    std::thread([&]
+                { found = graph->find_iri("http://example.org/a"); })
+        .join();
+    CHECK(found == 0);
+    CHECK(calls == 0);
+
+    graph->find_iri("http://example.org/a");
+    CHECK(calls == 1);
+}
+
+// The preparation registers rows, and the module responsible for
+// registering them may write an IRI of its own: those questions read the
+// table as it currently stands rather than invoking the preparation again
+// from within it. The question that called the preparation reads the table
+// it left behind, ensuring the IRI that came first is mapped through the
+// rows registered for it.
+TEST_CASE("namespace table: a question asked while the preparation runs reads the table as it stands")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    int                         calls = 0;
+    graph->set_namespace_preparation([&]
+                                     {
+        ++calls;
+        graph->register_namespace(example_row);
+        graph->iri("http://example.org/inner");
+        return true; });
+
+    const Node alice = graph->iri("http://example.org/alice");
+    CHECK(calls == 1);
+    CHECK(graph->get_name(alice, "ex") == "ex:alice");
+    CHECK(graph->get_node("ex:inner", "ex") != 0);
+}
+
+// A module that cannot be imported, such as a standard library that is not
+// found, fails the line that brought the first IRI, as `.import rdf` fails
+// at that point. The table is not prepared in that case, and the next
+// question tries again rather than mapping through a table without the rows
+// of the module.
+TEST_CASE("namespace table: a preparation that fails reaches the caller, and the next question calls it again")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = interactive.graph();
+    int                         calls = 0;
+    graph->set_namespace_preparation([&calls]
+                                     {
+        if (++calls == 1) throw std::runtime_error("the module is not there");
+        return true; });
+
+    CHECK_THROWS_WITH(graph->iri("http://example.org/a"), "the module is not there");
+    CHECK(graph->find_iri("http://example.org/a") == 0);
+    CHECK(calls == 2);
+    graph->iri("http://example.org/b");
+    CHECK(calls == 2);
+}
+
+// The session answers that the table is not prepared while a module that
+// takes the place of rdf is still being imported: its rows may come after
+// the IRI that asked, and a module that fails gives the id back, so the next
+// IRI imports rdf. Until the preparation answers that the table is prepared,
+// a question maps through the table as it stands, and the next question
+// calls the preparation again.
+TEST_CASE("namespace table: a preparation that answers that the table is not prepared is called again at the next question")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph    = interactive.graph();
+    int                         calls    = 0;
+    bool                        prepared = false;
+    graph->set_namespace_preparation([&]
+                                     {
+        ++calls;
+        return prepared; });
+
+    const Node alice = graph->iri("http://example.org/alice");
+    CHECK(alice == graph->get_node("http://example.org/alice", iri_language));
+    CHECK(graph->find_iri("http://example.org/alice") == alice);
+    CHECK(calls == 2);
+
+    prepared = true;
+    graph->iri("http://example.org/bob");
+    graph->iri("http://example.org/carol");
+    CHECK(calls == 3);
+}
+
 // The rdf module registers the engine's own row again, and a module may be
 // imported twice. An equal row changes nothing, and above all it keeps what
 // the row in force knows: that nodes were mapped via it, which a save
@@ -1631,7 +1869,7 @@ TEST_CASE("namespace table: registering a row equal to one in force changes noth
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     graph->iri("http://example.org/alice");
     REQUIRE(text_of(graph->recorded_namespace_rows()) == text_of({example_row}));
@@ -1653,7 +1891,7 @@ TEST_CASE("namespace table: a different row replaces a row through which no node
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     REQUIRE(graph->find_iri("http://example.org/alice") == 0);
 
@@ -1673,7 +1911,7 @@ TEST_CASE("namespace table: a row that differs from an unused row in its pattern
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     REQUIRE(graph->map_iri("http://example.org/a1").language == iri_language);
 
@@ -1695,7 +1933,7 @@ TEST_CASE("namespace table: a row is refused when the network holds a node named
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     const Node                  alice = graph->iri("http://example.org/alice");
     const auto                  nodes = graph->count();
 
@@ -1711,8 +1949,8 @@ TEST_CASE("namespace table: a row is refused when the network holds a node named
     CHECK(refusal
           == "The row for the namespace \"http://example.org/\" (language 'ex', name prefix 'ex:', pattern '[a-z]+') is not registered: this network holds a node whose IRI the row "
              "would map onto another name. It is <http://example.org/alice>, which carries the name of the IRI itself in the language \"<iri>\" and would get the name \"ex:alice\" in "
-             "the language \"ex\". A row has to be registered before the first IRI of its namespace reaches the network: a script that uses the rows of a module imports it first, as "
-             "in \".import rdf\" at its beginning.");
+             "the language \"ex\". A row has to be registered before the first IRI of its namespace reaches the network: the rows of the module rdf come before the first IRI of a "
+             "network, and a module with rows of its own is imported before the first IRI of its namespaces. Given a list of rows, zelph/namespace leaves out such a row and returns it.");
 
     CHECK(text_of(graph->namespace_rows()) == text_of({engine_row}));
     CHECK(graph->count() == nodes);
@@ -1729,7 +1967,7 @@ TEST_CASE("namespace table: a row is taken when no IRI of the network would get 
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     const Node                  other = graph->iri("http://other.org/alice");
     const Node                  upper = graph->iri("http://example.org/Alice");
 
@@ -1748,7 +1986,7 @@ TEST_CASE("namespace table: the refusal of a row names the first node in the ord
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->iri("http://example.org/carol");
     graph->iri("http://example.org/bob");
     graph->iri("http://example.org/Dave");
@@ -1774,7 +2012,7 @@ TEST_CASE("namespace table: a row with a longer namespace is refused where it wo
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     const Node alice = graph->iri("http://example.org/alice");
     const Node anna  = graph->node("ex:anna", "ex");
@@ -1809,7 +2047,7 @@ TEST_CASE("namespace table: a row with a longer namespace is taken below a recor
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     const Node alice = graph->iri("http://example.org/alice");
 
@@ -1839,7 +2077,7 @@ TEST_CASE("namespace table: a row with a longer namespace is taken below a row t
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     const Node alice = graph->node("ex:alice", "ex");
     REQUIRE(graph->recorded_namespace_rows().empty());
@@ -1857,7 +2095,7 @@ TEST_CASE("namespace table: a row that replaces an unused row is refused where i
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
 
     const NamespaceRow digits{"http://example.org/", "ex", "ex:", "[0-9]+"};
     graph->register_namespace(digits);
@@ -1872,6 +2110,136 @@ TEST_CASE("namespace table: a row that replaces an unused row is refused where i
     CHECK(graph->iri("http://example.org/alice") == alice);
 }
 
+// A list of rows is registered as its rows are registered one by one: a row
+// equal to one already in force causes no change, the engine's row has no
+// effect, another row for a namespace through which a node was mapped stays
+// out with the note, and the remaining rows are taken. The module rdf
+// registers its rows in this way, the engine's row included.
+TEST_CASE("namespace table: a list of rows is registered as its rows are one by one")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = without_preparation(interactive);
+    graph->register_namespace(example_row);
+    graph->iri("http://example.org/alice");
+    const NamespaceRow com{"http://example.com/", "com", "c:", "[a-z]+"};
+    graph->register_namespace(com);
+
+    const NamespaceRow net{"http://example.net/", "net", "n:", "[a-z]+"};
+    collector.clear();
+    const auto skipped = graph->register_namespaces({com, engine_row, {"http://example.org/", "other", "o:", "[a-z]+"}, net});
+    CHECK(skipped.empty());
+    CHECK(count_outputs_containing(collector, conflict_note) == 1);
+    CHECK(text_of(graph->namespace_rows()) == text_of({com, net, example_row, engine_row}));
+    CHECK(graph->get_name(graph->iri("http://example.net/bob"), "net") == "n:bob");
+}
+
+// A loaded network can hold nodes named by IRIs that a row of a module
+// would otherwise map onto other names, because it was built without that
+// row. A list leaves such a row out instead of refusing it: the IRIs of its
+// namespace continue to name the same nodes, the other rows of the list are
+// taken, and the list says which rows it left out, specifying the number of
+// such nodes and the first of them in the order of the IRIs, so that a
+// module can name them. The line that brought the first IRI of the network
+// then runs on.
+TEST_CASE("namespace table: a list leaves out a row that the network stands against and registers the others")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = without_preparation(interactive);
+    const Node                  bob   = graph->iri("http://example.org/bob");
+    const Node                  alice = graph->iri("http://example.org/alice");
+
+    const NamespaceRow             net{"http://example.net/", "net", "n:", "[a-z]+"};
+    std::vector<Zelph::SkippedRow> skipped;
+    CHECK_NOTHROW(skipped = graph->register_namespaces({example_row, net}));
+    REQUIRE(skipped.size() == 1);
+    CHECK(skipped[0].row == example_row);
+    CHECK(skipped[0].nodes == 2);
+    CHECK(skipped[0].first == alice);
+    CHECK(skipped[0].first_iri == "http://example.org/alice");
+    CHECK(skipped[0].carried_language == iri_language);
+    CHECK(skipped[0].carried_name == "http://example.org/alice");
+    CHECK(skipped[0].mapped_language == "ex");
+    CHECK(skipped[0].mapped_name == "ex:alice");
+
+    CHECK(text_of(graph->namespace_rows()) == text_of({net, engine_row}));
+    CHECK(graph->iri("http://example.org/bob") == bob);
+    CHECK(graph->get_name(graph->iri("http://example.org/carol"), iri_language) == "http://example.org/carol");
+    CHECK(graph->get_node("ex:alice", "ex") == 0);
+}
+
+// The rows of a list are judged against the table that holds the others
+// that are taken. Of two rows whose namespaces an IRI begins with, the
+// longer one maps it; once that row is left out, the shorter one maps the
+// same IRI and must be judged for it too, or it would hand the IRI to
+// another node after all.
+TEST_CASE("namespace table: a row of a list is judged against the table with the other rows that are taken")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = without_preparation(interactive);
+    const Node                  deep  = graph->iri("http://example.org/a/b");
+
+    const NamespaceRow longer{"http://example.org/a/", "ex", "a:", "[a-z]+"};
+    const NamespaceRow shorter{"http://example.org/", "ex", "ex:", "[a-z/]+"};
+    const auto         skipped = graph->register_namespaces({shorter, longer});
+    CHECK(skipped.size() == 2);
+    CHECK(text_of(graph->namespace_rows()) == text_of({engine_row}));
+    CHECK(graph->iri("http://example.org/a/b") == deep);
+}
+
+// A row left out of a list stands against every node whose IRI it would map
+// onto another name, including the nodes of a longer row of the same list
+// that is left out as well: it reports them as the single row reports them
+// when it is refused, with their number and the first of them, which a
+// module passes on in its note. A round of the judgement charges an IRI to
+// the longest row alone, and the shorter row used to count only the rest,
+// with a different first node.
+TEST_CASE("namespace table: a row left out of a list counts every node it stands against, as the single row does")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = without_preparation(interactive);
+    const Node                  deep  = graph->iri("http://example.org/a/b");
+    graph->iri("http://example.org/c");
+
+    const NamespaceRow longer{"http://example.org/a/", "ex", "a:", "[a-z]+"};
+    const NamespaceRow shorter{"http://example.org/", "ex", "ex:", "[a-z/]+"};
+    CHECK_THROWS_WITH(graph->register_namespace(shorter),
+                      doctest::Contains("this network holds 2 nodes whose IRIs the row would map onto another name. The first of them is <http://example.org/a/b>, "
+                                        "which carries the name of the IRI itself in the language \"<iri>\" and would get the name \"ex:a/b\" in the language \"ex\"."));
+
+    const auto skipped = graph->register_namespaces({shorter, longer});
+    REQUIRE(skipped.size() == 2);
+    CHECK(skipped[0].row == shorter);
+    CHECK(skipped[0].nodes == 2);
+    CHECK(skipped[0].first == deep);
+    CHECK(skipped[0].first_iri == "http://example.org/a/b");
+    CHECK(skipped[0].mapped_name == "ex:a/b");
+    CHECK(skipped[1].row == longer);
+    CHECK(skipped[1].nodes == 1);
+    CHECK(skipped[1].first == deep);
+}
+
+// A list is refused in its entirety when one of its rows cannot be
+// registered, or when two of its rows pertain to the same namespace, which
+// holds only one row: no row from it is added to the table, so a module
+// that holds such a list leaves the table unchanged.
+TEST_CASE("namespace table: a list with a row that cannot be registered registers none of its rows")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    Zelph* const                graph = without_preparation(interactive);
+
+    const NamespaceRow net{"http://example.net/", "net", "n:", "[a-z]+"};
+    CHECK_THROWS_AS(graph->register_namespaces({net, {"http://e.org/", "x", "", "[a-z"}}), std::invalid_argument);
+    CHECK_THROWS_WITH_AS(graph->register_namespaces({net, example_row, {"http://example.org/", "other", "o:", "[a-z]+"}}),
+                         doctest::Contains("The list holds two rows for the namespace \"http://example.org/\""),
+                         std::invalid_argument);
+    CHECK(text_of(graph->namespace_rows()) == text_of({engine_row}));
+}
+
 // Once a node has been mapped via a row, the same IRI must continue to
 // name the same node, so another row for that namespace is not taken. The
 // session is informed once per namespace, not on every import of a module
@@ -1882,7 +2250,7 @@ TEST_CASE("namespace table: a different row for a namespace through which a node
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
     graph->register_namespace(example_row);
     const Node alice = graph->iri("http://example.org/alice");
 
@@ -1936,7 +2304,7 @@ TEST_CASE("namespace table: no row is registered within the namespace of the eng
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
-    Zelph* const                graph = interactive.graph();
+    Zelph* const                graph = without_preparation(interactive);
 
     CHECK_THROWS_WITH_AS(graph->register_namespace({"https://zelph.org/ns#l", "mine", "", "[a-z]+"}),
                          doctest::Contains("The namespace \"https://zelph.org/ns#l\" lies within \"https://zelph.org/ns#\", which holds the engine's own vocabulary, and no row is "
@@ -2363,7 +2731,8 @@ TEST_CASE("namespace table: a load leaves the rows that mapped no node of the fi
 // A row introduced by a loaded file is recorded in the loading session
 // exactly as it was in the saving session: a module that registers a
 // different row for its namespace gets the note and leaves the loaded row
-// in force.
+// in force. The session prepares the table, so the registration brings the
+// rows of rdf first, and they stand beside the loaded row.
 TEST_CASE("namespace table: a registration that conflicts with a row of a loaded file is not taken, with the note")
 {
     const fs::path file  = temp_file("conflict.bin");
@@ -2376,6 +2745,17 @@ TEST_CASE("namespace table: a registration that conflicts with a row of a loaded
         interactive.process(".save \"" + file.string() + "\"");
     }
 
+    std::vector<NamespaceRow> expected;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process(".import rdf");
+        expected = interactive.graph()->namespace_rows();
+    }
+    expected.push_back(example_row);
+    std::sort(expected.begin(), expected.end(), [](const NamespaceRow& a, const NamespaceRow& b)
+              { return a.iri_namespace < b.iri_namespace; });
+
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     interactive.process(".load \"" + file.string() + "\"");
@@ -2385,7 +2765,7 @@ TEST_CASE("namespace table: a registration that conflicts with a row of a loaded
     collector.clear();
     graph->register_namespace({"http://example.org/", "other", "o:", "[a-z]+"});
     CHECK(count_outputs_containing(collector, conflict_note) == 1);
-    CHECK(text_of(graph->namespace_rows()) == text_of({example_row, engine_row}));
+    CHECK(text_of(graph->namespace_rows()) == text_of(expected));
     CHECK(graph->iri("http://example.org/alice") == alice);
 }
 

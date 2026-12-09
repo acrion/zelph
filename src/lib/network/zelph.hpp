@@ -347,6 +347,54 @@ namespace zelph::network
         // create any node.
         void register_namespace(NamespaceRow row);
 
+        // A row that register_namespaces leaves out because the network
+        // holds a node whose IRI the table with the row would map onto
+        // another name: how many such nodes exist, and the node whose IRI
+        // comes first in the order of its bytes, along with that IRI, the
+        // name the node carries, and the name the row would give it.
+        struct SkippedRow
+        {
+            NamespaceRow row;
+            std::size_t  nodes{0};
+            Node         first{0};
+            std::string  first_iri;
+            std::string  carried_language;
+            std::string  carried_name;
+            std::string  mapped_language;
+            std::string  mapped_name;
+        };
+
+        // Registers the rows of a list as register_namespace registers a
+        // single one, judging them together against the names of the network
+        // in a single pass over those names. A row that the network stands
+        // against, which register_namespace refuses with its error, is left
+        // out instead and returned; the remaining rows are registered, and
+        // the IRIs of the namespace of a row left out keep the names they
+        // have. A row is judged with respect to the table that holds the
+        // other rows of the list that are taken. Throws std::invalid_argument,
+        // registering no row, for a row that register_namespace refuses with
+        // that exception and for a list that holds two rows of one namespace.
+        std::vector<SkippedRow> register_namespaces(std::vector<NamespaceRow> rows);
+
+        // The session's preparation of the namespace table: the engine calls
+        // it once per network, before the table is asked for the first time
+        // about an IRI outside the engine's own namespace
+        // (https://zelph.org/ns#) or given a row, and the session imports the
+        // module rdf there, ensuring that an IRI names the same node across
+        // every script. Asking is what iri(), find_iri(), map_iri() and with
+        // it the guard of the IRI language, iri_of(), register_namespace(s)
+        // and namespace_table() do; printing a node asks nothing. A load
+        // restarts with the table from the file. The engine calls it on the
+        // thread that set it and on no other: a different thread maps through
+        // the table as it stands. Questions asked while it runs read the table
+        // as it stands, and when it throws, the exception reaches the caller
+        // and the next question calls it again. It answers whether the table
+        // is prepared; when it answers false, the question maps through the
+        // table as it stands and the next question calls it again, as the
+        // session answers while a module that takes the place of rdf is
+        // still being imported.
+        void set_namespace_preparation(std::function<bool()> prepare);
+
         // The rows in force, and those among them through which a node of
         // this network was mapped, which a save writes into the file. Both
         // in the order of the bytes of their namespaces.
@@ -456,15 +504,30 @@ namespace zelph::network
         NamespaceTable::Mapping map_through(const NamespaceTable& table, std::string_view iri, std::string& buffer, Node& carrier) const;
 
         // find_iri(), and whether the row that applied is noted as one
-        // through which a node of the network was mapped. Printing a node
-        // asks without the note.
+        // through which a node of the network was mapped. A lookup with the
+        // note is a question to the table and triggers its preparation
+        // (set_namespace_preparation); printing a node asks without the note
+        // and without the preparation.
         Node lookup_iri(std::string_view iri, bool note) const;
 
-        // Throws when the network holds a node whose IRI `next` maps to a
-        // different name than `current` does, where `next` is `current` with
-        // `row` added or put in place of a row through which no node was mapped
-        // (register_namespace).
-        void refuse_displacing_row(const NamespaceTable& current, const NamespaceTable& next, const NamespaceRow& row) const;
+        // The rows of `pending` that the network stands against: those which,
+        // within `current` alongside the other rows of `pending` that are
+        // taken, map the IRI of a node onto another name than `current` maps
+        // it onto, the name the node carries. `pending` holds rows to be
+        // added to `current` or put in place of a row through which no node
+        // was mapped (register_namespaces). `taken` receives, for each row of
+        // `pending`, whether it is taken. A row returned counts every node
+        // it stands against within `current` alongside the rows taken.
+        std::vector<SkippedRow> displacing_rows(const NamespaceTable& current, const std::vector<NamespaceTable::Entry>& pending, std::vector<bool>& taken) const;
+
+        // The table as the session prepared it (set_namespace_preparation),
+        // for a question about `iri`: an IRI within the engine's namespace
+        // needs no preparation.
+        std::shared_ptr<const NamespaceTable> table_for(std::string_view iri) const;
+
+        // The sole location at which the engine calls the session's
+        // preparation.
+        void prepare_namespaces() const;
 
         // Whether `token` begins with a prefix in force and its colon,
         // which is asked behind a test of its first character.

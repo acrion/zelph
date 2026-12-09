@@ -43,6 +43,8 @@ fn main() {
 }
 ```
 
+A program that uses IRIs also needs zelph’s standard library at run time: the first IRI of a network imports the module `rdf` from it ([The C ABI](capi.md#lifetime-and-threading)). The library is searched in the directory that `ZELPH_STDLIB` names, then as `stdlib` beside the program’s executable, as `../share/zelph` relative to it, and in `/usr/local/share/zelph` and `/usr/share/zelph` on systems other than Windows. A binary that cargo builds has no library beside it, so it names the `stdlib` directory of the checkout through `ZELPH_STDLIB`, just as the tests of this crate do.
+
 ## The build
 
 `zelph-sys` builds zelph on each `cargo build` instead of simply detecting its presence. A stale library is the failure this prevents: it quietly invalidates each measurement based on it and nothing in the output conveys this.

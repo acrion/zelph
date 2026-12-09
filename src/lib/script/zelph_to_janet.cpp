@@ -619,29 +619,30 @@ namespace zelph
         return code;
     }
 
+    ScriptEngine::Impl::ParsedText::ParsedText(const Impl& impl, const std::string& text)
+    {
+        Janet match_fun;
+        if (janet_resolve(impl._janet_env, janet_csymbol("zelph-safe-parse"), &match_fun) != JANET_BINDING_DEF) return;
+
+        Janet args[2] = {impl._zelph_peg, janet_cstringv(text.c_str())};
+        Janet result;
+        if (pcall_rooted(janet_unwrap_function(match_fun), 2, args, &result) != JANET_SIGNAL_OK || !janet_checktype(result, JANET_ARRAY)) return;
+
+        // Rooted before anything allocates (pcall_rooted).
+        janet_gcroot(result);
+        _tree = janet_unwrap_array(result);
+    }
+
+    ScriptEngine::Impl::ParsedText::~ParsedText()
+    {
+        if (_tree != nullptr) janet_gcunroot(janet_wrap_array(const_cast<JanetArray*>(_tree)));
+    }
+
     std::string ScriptEngine::transform_statement(const std::string& expanded, const bool pattern) const
     {
-        JanetSymbol      match_sym = janet_csymbol("zelph-safe-parse");
-        Janet            match_fun_out;
-        JanetBindingType bt = janet_resolve(_pImpl->_janet_env, match_sym, &match_fun_out);
-
-        if (bt != JANET_BINDING_DEF) return "";
-
-        JanetFunction* match_fun = janet_unwrap_function(match_fun_out);
-        Janet          args[2]   = {_pImpl->_zelph_peg, janet_cstringv(expanded.c_str())};
-        Janet          result;
-
-        if (Impl::pcall_rooted(match_fun, 2, args, &result) != JANET_SIGNAL_OK)
-        {
-            return "";
-        }
-        if (janet_checktype(result, JANET_NIL))
-        {
-            return "";
-        }
-
-        JanetArray* tree = janet_unwrap_array(result);
-        if (tree->count < 1) return "";
+        const Impl::ParsedText  parsed(*_pImpl, expanded);
+        const JanetArray* const tree = parsed.tree();
+        if (tree == nullptr || tree->count < 1) return "";
 
         const Janet* root_data;
         int32_t      root_len;
@@ -1419,16 +1420,9 @@ namespace zelph
     {
         using NestedOp = Impl::NestedOp;
 
-        Janet match_fun_out;
-        if (janet_resolve(_pImpl->_janet_env, janet_csymbol("zelph-safe-parse"), &match_fun_out) != JANET_BINDING_DEF) return false;
-
-        Janet args[2] = {_pImpl->_zelph_peg, janet_cstringv(input.c_str())};
-        Janet result;
-        if (Impl::pcall_rooted(janet_unwrap_function(match_fun_out), 2, args, &result) != JANET_SIGNAL_OK) return false;
-        if (!janet_checktype(result, JANET_ARRAY)) return false;
-
-        const JanetArray* tree = janet_unwrap_array(result);
-        if (tree->count < 1) return false;
+        const Impl::ParsedText  parsed(*_pImpl, input);
+        const JanetArray* const tree = parsed.tree();
+        if (tree == nullptr || tree->count < 1) return false;
 
         const Janet* root_data;
         int32_t      root_len;
@@ -1497,16 +1491,9 @@ namespace zelph
             text    = code.substr(q + 1);
         }
 
-        Janet match_fun_out;
-        if (janet_resolve(_janet_env, janet_csymbol("zelph-safe-parse"), &match_fun_out) != JANET_BINDING_DEF) return false;
-
-        Janet args[2] = {_zelph_peg, janet_cstringv(text.c_str())};
-        Janet result;
-        if (pcall_rooted(janet_unwrap_function(match_fun_out), 2, args, &result) != JANET_SIGNAL_OK) return false;
-        if (!janet_checktype(result, JANET_ARRAY)) return false;
-
-        const JanetArray* tree = janet_unwrap_array(result);
-        if (tree->count < 1) return false;
+        const ParsedText        parsed(*this, text);
+        const JanetArray* const tree = parsed.tree();
+        if (tree == nullptr || tree->count < 1) return false;
 
         const Janet* root;
         int32_t      root_len;

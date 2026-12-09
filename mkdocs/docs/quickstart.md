@@ -169,7 +169,7 @@ zelph ships with a standard library of scripts. When a script given to `.import`
 ```
 .import math                 # the whole mathematics stack in one import
 .import sparql               # SPARQL query interface
-.import rdf                  # namespace table: Wikidata's IRIs as Q42, P31, p:P2738, ...
+.import rdf                  # Wikidata's IRIs as Q42, P31, ...; the first IRI imports it
 .import rdf-types            # the rule (X rdf:type C) => (X ~ C)
 .import wikidata-classes     # Wikidata class hierarchy: culprits, chains, reports
 .import decimal-arithmetic   # rule-based arithmetic, base 10 (+ - * / mod cmp ^)

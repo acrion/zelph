@@ -33,6 +33,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -570,6 +571,31 @@ namespace
         {"https://zelph.org/ns#", "lt"},
     };
 
+    // A file written for the case, under the directory of temporary files.
+    fs::path write_file(const std::string& name, const std::string& body)
+    {
+        const auto path = fs::temp_directory_path() / ("zelph_iri_display_" + name);
+        std::ofstream(path) << body;
+        return path;
+    }
+
+    // A network saved by a session in which a module that provides the id rdf
+    // took the place of rdf, as an engine whose module lacked the rows of rdf
+    // would build it: its IRIs of Wikidata are nodes of the IRI language,
+    // which the rows of rdf would map onto other names.
+    fs::path network_without_rows(const std::string& name)
+    {
+        const auto provider = write_file(name + "_provider.zph", ".provides rdf\n");
+        const auto file     = fs::temp_directory_path() / ("zelph_iri_display_" + name + ".bin");
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            process_lines(interactive, ".import " + provider.string() + "\n<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>\n.save " + file.string());
+        }
+        fs::remove(provider);
+        return file;
+    }
+
     // The rows in force, each as its namespace, language, and name prefix.
     std::set<std::tuple<std::string, std::string, std::string>> rows_in_force(const zelph::network::Zelph& graph)
     {
@@ -679,44 +705,69 @@ TEST_CASE("iri rows: a local name that the row refuses keeps its IRI as its name
     CHECK(echo(collector, interactive, "x p <http://www.wikidata.org/entity/p:P2738>") == "x p <http://www.wikidata.org/entity/p:P2738>");
 }
 
-// An IRI refers to a single node for the duration of its network's
-// existence. A script that writes an IRI from Wikidata before importing the
-// module `rdf` has made that IRI a node within the IRI language, and the
-// row of the module would hand the IRI to the node named by the id: the
-// first node continued printing as the IRI and read back as the second. The
-// import is refused at that row, the message names the node and says that
-// the module must come first, and the IRI maintains its reference to the
-// node it originally denoted.
-TEST_CASE("iri rows: the module rdf is refused behind an IRI that one of its rows would map onto a name")
+// An IRI refers to a single node throughout the duration of its network. A
+// network built without a row of the module rdf holds nodes named by IRIs that
+// the row would map onto other names (network_without_rows). Loaded into a
+// session, it meets the module at its first IRI. The module leaves such a row
+// out, the IRIs continue to name their nodes, its other rows are taken, and a
+// note names each row left out with its first node and their count, once per
+// network: the line that brought the first IRI runs on rather than failing, and
+// the IRIs of the network keep the nodes they had.
+TEST_CASE("iri rows: rdf leaves out a row that a loaded network stands against, with one note, and the line runs on")
 {
+    const auto file = network_without_rows("without_rows");
+
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
-    interactive.process("<http://www.wikidata.org/entity/Q42> p x");
-    const Node first = graph->find_iri("http://www.wikidata.org/entity/Q42");
-    REQUIRE(first != 0);
+    interactive.process(".load " + file.string());
+    const Node q42 = graph->get_node("http://www.wikidata.org/entity/Q42", iri_language);
+    REQUIRE(q42 != 0);
 
-    std::string refusal;
-    try
-    {
-        interactive.process(".import rdf");
-    }
-    catch (const std::exception& e)
-    {
-        refusal = e.what();
-    }
-    CHECK(refusal.find("The row for the namespace \"http://www.wikidata.org/entity/\" (language 'wikidata', name prefix '', pattern '[QPE][1-9][0-9]*|L[1-9][0-9]*(-[FS][1-9][0-9]*)?') "
-                       "is not registered: this network holds a node whose IRI the row would map onto another name. It is <http://www.wikidata.org/entity/Q42>, which carries the "
-                       "name of the IRI itself in the language \"<iri>\" and would get the name \"Q42\" in the language \"wikidata\".")
-          != std::string::npos);
-    CHECK(refusal.find("A row has to be registered before the first IRI of its namespace reaches the network: a script that uses the rows of a module imports it first, as in "
-                       "\".import rdf\" at its beginning.")
-          != std::string::npos);
-
-    CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == first);
+    const std::string note = "Note: this network holds nodes whose IRIs the rows of the module rdf for <http://www.wikidata.org/entity/> (2 nodes, the first "
+                             "<http://www.wikidata.org/entity/Q42>), <http://www.wikidata.org/prop/direct/> (1 node, the first <http://www.wikidata.org/prop/direct/P31>) "
+                             "would map onto other names, so these rows are left out and those IRIs keep naming the nodes they name.";
+    collector.clear();
+    CHECK_NOTHROW(interactive.process("<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q7>"));
+    CHECK(count_outputs_containing(collector, "Note:") == 1);
+    CHECK(any_output_contains(collector, note));
+    CHECK(answers(collector, interactive, "<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> X")
+          == std::vector<std::string>{"<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>",
+                                      "<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q7>"});
+    CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == q42);
     CHECK(graph->get_node("Q42", "wikidata") == 0);
-    CHECK(echo(collector, interactive, "<http://www.wikidata.org/entity/Q42> q y") == "<http://www.wikidata.org/entity/Q42> q y");
-    CHECK(answers(collector, interactive, "<http://www.wikidata.org/entity/Q42> p X") == std::vector<std::string>{"<http://www.wikidata.org/entity/Q42> p x"});
+    CHECK(graph->iri("http://www.wikidata.org/prop/P2738") == graph->get_node("p:P2738", "wikidata"));
+
+    collector.clear();
+    interactive.process("<http://www.wikidata.org/entity/Q1> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>");
+    interactive.process(".import rdf");
+    CHECK_FALSE(any_output_contains(collector, "Note:"));
+
+    // Another load is another network, which meets the module anew.
+    interactive.process(".load " + file.string());
+    collector.clear();
+    interactive.process("<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>");
+    CHECK(count_outputs_containing(collector, note) == 1);
+    fs::remove(file);
+}
+
+// A `?` line asserts its request in a quiet first pass, which drops what the
+// output says. When the request brings the first IRI of a loaded network, the
+// module rdf is imported within that pass, and its note on the rows it leaves
+// out belongs to the session rather than to the pass: it is printed, once,
+// as it is behind any other line.
+TEST_CASE("iri rows: the note of rdf comes when a ? line brings the first IRI of a loaded network")
+{
+    const auto                  file = network_without_rows("question");
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(".load " + file.string());
+    fs::remove(file);
+
+    collector.clear();
+    interactive.process("? <http://www.wikidata.org/entity/Q1> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>");
+    CHECK(count_outputs_containing(collector, "Note: this network holds nodes whose IRIs the rows of the module rdf for <http://www.wikidata.org/entity/> (2 nodes") == 1);
+    CHECK(interactive.graph()->find_iri("http://www.wikidata.org/entity/Q1") == interactive.graph()->get_node("http://www.wikidata.org/entity/Q1", iri_language));
 }
 
 // The longest namespace decides, so a row registered beneath a row
@@ -821,39 +872,485 @@ TEST_CASE("iri rows: a vocabulary without a row keeps its full IRIs")
     }
 }
 
-// The engine knows no Wikidata of its own: without the module, a Wikidata
-// IRI functions as a node within the IRI language. The engine's row is
-// active from the start, so its vocabulary includes its IRIs in every
-// session.
-TEST_CASE("iri rows: without the module rdf an IRI of Wikidata is a node of <iri>, and the engine's row maps")
+// An IRI names the same node across every script. The engine knows no
+// Wikidata of its own; the session imports the module rdf before the
+// namespace table is first asked about an IRI, so
+// <http://www.wikidata.org/entity/Q42> is the item Q42 regardless of whether
+// a script imported the module, and of which path brought the first IRI: a
+// statement, a command, the functions for Janet, the guard of the IRI
+// language, or a row of the script's own. The import announces no file, as
+// nobody typed it. The engine's row is active from the start, so its
+// vocabulary has its IRIs before any import occurs.
+TEST_CASE("iri rows: the first IRI of a session imports the module rdf, whichever path brings it")
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
-
-    CHECK(rows_in_force(*graph) == std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}});
-    CHECK(graph->iri("http://www.wikidata.org/entity/Q42") == graph->get_node("http://www.wikidata.org/entity/Q42", iri_language));
+    REQUIRE(rows_in_force(*graph) == std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}});
     CHECK(graph->iri("https://zelph.org/ns#lt") == graph->get_node("zelph:lt", "zelph"));
+
+    SUBCASE("a statement")
+    {
+        interactive.process("<http://www.wikidata.org/entity/Q42> p x");
+    }
+    SUBCASE("a command")
+    {
+        interactive.process(".name <http://www.wikidata.org/entity/Q42> en douglas");
+    }
+    SUBCASE("zelph/iri")
+    {
+        interactive.process(R"(%(zelph/iri "http://www.wikidata.org/entity/Q42"))");
+    }
+    SUBCASE("zelph/iri-of")
+    {
+        interactive.process(R"(%(zelph/iri-of (zelph/resolve "x")))");
+    }
+    SUBCASE("the guard of the IRI language")
+    {
+        interactive.process(".name x <iri> http://example.org/x");
+    }
+    SUBCASE("zelph/namespace")
+    {
+        interactive.process(R"(%(zelph/namespace "http://example.org/" "ex" "ex:" "[a-z]+"))");
+    }
+
+    const auto rows = rows_in_force(*graph);
+    CHECK(std::includes(rows.begin(), rows.end(), specified_rows.begin(), specified_rows.end()));
+    CHECK(graph->iri("http://www.wikidata.org/entity/Q42") == graph->get_node("Q42", "wikidata"));
+    CHECK_FALSE(any_event_contains(collector, "Importing file"));
 }
 
 // Importing a module a second time does not alter a registered row, so a
-// script can import the module regardless of prior imports: the rows
-// persist unchanged, no note is printed, and no node is made.
-TEST_CASE("iri rows: importing rdf twice changes nothing")
+// script can import rdf regardless of the import brought by its first IRI.
+// When the module is imported by hand before that IRI, its own registration
+// is the first question to the table, and it finds the module imported: it
+// imports nothing a second time and makes no mention of it, and neither does
+// the IRI. Following that IRI, the import is skipped as a second import is.
+// The rows remain unaltered, no note is printed, and no node is made.
+TEST_CASE("iri rows: importing rdf by hand, before or after the first IRI, changes nothing")
 {
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
-    interactive.process(".import rdf");
-    interactive.process("x p <http://www.wikidata.org/entity/Q42>");
 
-    const auto rows   = graph->namespace_rows();
-    const auto before = graph->count();
+    SUBCASE("before the first IRI")
+    {
+        interactive.process(".import rdf");
+        CHECK(any_event_contains(collector, "Importing file"));
+        CHECK_FALSE(any_event_contains(collector, "Skipping"));
+        const auto rows = graph->namespace_rows();
+        collector.clear();
+        interactive.process("x p <http://www.wikidata.org/entity/Q42>");
+        CHECK_FALSE(any_event_contains(collector, "Skipping"));
+        CHECK(graph->namespace_rows() == rows);
+    }
+
+    SUBCASE("after the first IRI")
+    {
+        interactive.process("x p <http://www.wikidata.org/entity/Q42>");
+        const auto rows   = graph->namespace_rows();
+        const auto before = graph->count();
+        collector.clear();
+        interactive.process(".import rdf");
+        CHECK(any_event_contains(collector, "Skipping already imported"));
+        CHECK(graph->namespace_rows() == rows);
+        CHECK(graph->count() == before);
+        CHECK_FALSE(any_event_contains(collector, "Note:"));
+    }
+
+    CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == graph->get_node("Q42", "wikidata"));
+}
+
+// A module that provides the id rdf takes the place of rdf, just as it does
+// for `.import rdf`: where such a module was imported, the first IRI imports
+// nothing further and says nothing about it, and the rows in force belong to
+// the module. A module with rows of its own meets the first question with
+// its own registration while being imported; a module lacking rows meets it
+// at the first IRI, at the top level of the session, where importing rdf in
+// its place would cause the session to fail with the warning about a module
+// id that another module provides.
+TEST_CASE("iri rows: a module that provides the id rdf takes its place at the first IRI")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph            = interactive.graph();
+    const auto                  only_the_engines = std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}};
+
+    SUBCASE("a module with rows of its own")
+    {
+        const auto provider = write_file("own_rows.zph", ".provides rdf\n%(zelph/namespace \"http://www.wikidata.org/entity/\" \"mine\" \"wd:\" \"Q[0-9]+\")\n");
+        interactive.process(".import " + provider.string());
+        fs::remove(provider);
+        CHECK_FALSE(any_event_contains(collector, "kipping"));
+
+        collector.clear();
+        interactive.process("<http://www.wikidata.org/entity/Q42> p x");
+        auto expected = only_the_engines;
+        expected.insert({"http://www.wikidata.org/entity/", "mine", "wd:"});
+        CHECK(rows_in_force(*graph) == expected);
+        CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == graph->get_node("wd:Q42", "mine"));
+    }
+
+    SUBCASE("a module without rows")
+    {
+        const auto provider = write_file("no_rows.zph", ".provides rdf\n");
+        interactive.process(".import " + provider.string());
+        fs::remove(provider);
+
+        collector.clear();
+        interactive.process("<http://www.wikidata.org/entity/Q42> p x");
+        CHECK(rows_in_force(*graph) == only_the_engines);
+        CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == graph->get_node("http://www.wikidata.org/entity/Q42", iri_language));
+    }
+
+    CHECK_FALSE(any_event_contains(collector, "kipping"));
+    CHECK_FALSE(interactive.had_failure());
+}
+
+// A module that provides the id rdf takes the place of rdf once it is
+// imported in full. Its lines may bring the first IRI of the network before
+// its rows come, and a module that fails after that releases the id: the
+// next IRI imports rdf. The IRI of the failed module did not count as the
+// first one, which would have left the network without the rows of either
+// module.
+TEST_CASE("iri rows: after a module that provides the id rdf fails, the next IRI imports rdf")
+{
+    const auto                  provider = write_file("failing_provider.zph", ".provides rdf\n<http://example.org/x> <http://example.org/p> <http://example.org/o>\n%(error \"the provider fails\")\n");
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    CHECK_THROWS_WITH(interactive.process(".import " + provider.string()), doctest::Contains("the provider fails"));
+    fs::remove(provider);
+    CHECK(rows_in_force(*graph) == std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}});
+
+    interactive.process("<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>");
+    CHECK(rows_in_force(*graph) == specified_rows);
+    CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == graph->get_node("Q42", "wikidata"));
+}
+
+// A script can register a row of its own for a namespace that rdf also maps.
+// Registered before the first IRI of the script, the row is the first question
+// to the table, so rdf comes before it, and the row takes the place of the row
+// of rdf, through which no node has yet been mapped. Had rdf come after it, at
+// the first IRI, the row of rdf would have taken the place of the script's row
+// in turn. The other rows of rdf remain in force.
+TEST_CASE("iri rows: a row that a script registers before its first IRI stays in force over the row of rdf")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(R"(%(zelph/namespace "http://www.wikidata.org/entity/" "mine" "my:" "Q[1-9][0-9]*"))");
+    interactive.process("<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>");
+
+    const auto rows = rows_in_force(*graph);
+    CHECK(rows.count({"http://www.wikidata.org/entity/", "mine", "my:"}) == 1);
+    CHECK(rows.count({"http://www.wikidata.org/entity/", "wikidata", ""}) == 0);
+    CHECK(rows.count({"http://www.wikidata.org/prop/direct/", "wikidata", ""}) == 1);
+    CHECK(graph->find_iri("http://www.wikidata.org/entity/Q42") == graph->get_node("my:Q42", "mine"));
+    CHECK(graph->get_node("Q42", "wikidata") == 0);
+}
+
+// The first IRI imports rdf from the standard library alone, where .import
+// looks after the working directory. A file named rdf.zph in the working
+// directory is no module that the script asked for, and it does not run at
+// the first IRI; an `.import rdf` typed by hand still finds it first, as an
+// `.import` finds any file there.
+TEST_CASE("iri rows: the first IRI imports rdf from the standard library, not from the working directory")
+{
+    const auto directory = fs::temp_directory_path() / "zelph_iri_display_working_directory";
+    fs::create_directories(directory);
+    std::ofstream(directory / "rdf.zph") << "%(zelph/out \"the rdf of the working directory\")\n";
+    {
+        const WorkingDirectory      working_directory;
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process("%(os/cd \"" + directory.generic_string() + "\")");
+
+        SUBCASE("the first IRI")
+        {
+            interactive.process("<http://www.wikidata.org/entity/Q42> p x");
+            CHECK_FALSE(any_output_contains(collector, "the rdf of the working directory"));
+            CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+        }
+
+        SUBCASE("an .import rdf typed by hand")
+        {
+            interactive.process(".import rdf");
+            CHECK(any_output_contains(collector, "the rdf of the working directory"));
+        }
+    }
+    fs::remove_all(directory);
+}
+
+// The rows of rdf belong to the network they were registered for. `.new`
+// makes a new engine, and a load sets the table to the engine's row and the
+// rows from its file; in both cases, the next IRI imports the module anew,
+// ensuring the IRIs of the new network are mapped just as they are in every
+// other network.
+TEST_CASE("iri rows: after .new and after .load the next IRI imports rdf again")
+{
+    const auto                  file = fs::temp_directory_path() / "zelph_iri_display_again.bin";
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    const auto                  only_the_engines = std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}};
+
+    interactive.process("x p <http://www.wikidata.org/entity/Q42>");
+    REQUIRE(rows_in_force(*interactive.graph()) == specified_rows);
+
+    interactive.process(".new");
+    CHECK(rows_in_force(*interactive.graph()) == only_the_engines);
+    interactive.process("x p <http://www.wikidata.org/entity/Q42>");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+
+    interactive.process(".save " + file.string());
+    interactive.process(".load " + file.string());
+    fs::remove(file);
+    CHECK(rows_in_force(*interactive.graph()).size() < specified_rows.size());
+    interactive.process("y q <http://www.wikidata.org/prop/P2738>");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(interactive.graph()->find_iri("http://www.wikidata.org/prop/P2738") == interactive.graph()->get_node("p:P2738", "wikidata"));
+}
+
+// --- the import of rdf in the middle of a line --------------------------------
+//
+// The first IRI of a network may come in the middle of a line, and the import
+// of rdf runs there, alongside whatever the line holds: in a rule under
+// construction, in a Janet block, in a command, in a statement. Each case
+// holds one thing that the line keeps throughout.
+
+// The parser asks the namespace table as it walks the tree of a line:
+// whether the predicate of a statement about a statement is the relation ~,
+// among others, and for a `?` line first whether the line carries a
+// condition operator, which a walk of its own answers. The first such
+// question of a network imports rdf right there, and the import runs Janet
+// code, which may collect garbage while the tree is reachable only through
+// the walk. A module rdf that collects garbage upon import, here from a
+// library that ZELPH_STDLIB names, where a user keeps a library of their own,
+// reaches the collection that a larger module reaches by chance: the tree
+// outlives it, and the line conveys what it says.
+TEST_CASE("iri rows: rdf imported while the parser walks a line leaves the line intact")
+{
+    const auto library = fs::temp_directory_path() / "zelph_iri_display_library";
+    fs::create_directories(library);
+    std::ofstream(library / "rdf.zph") << ".provides rdf\n%\n(gccollect)\n(def- junk @[])\n(loop [i :range [0 100000]] (array/push junk (string \"junk\" i)))\n"
+                                          "(gccollect)\n(zelph/out \"the library's own rdf\")\n%\n";
+    {
+        const ScopedEnvironment     environment({{"ZELPH_STDLIB", library.string()}});
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+
+        SUBCASE("a statement")
+        {
+            CHECK_NOTHROW(interactive.process("(a b c) <http://example.org/p> d"));
+            CHECK(any_output_contains(collector, "the library's own rdf"));
+            CHECK(answers(collector, interactive, "(a b c) <http://example.org/p> X") == std::vector<std::string>{"(a b c) <http://example.org/p> d"});
+        }
+
+        // The walk meets rdfs:comment, whose question imports the module,
+        // before it reaches the negation written out, which it refuses.
+        SUBCASE("a ? line")
+        {
+            CHECK_THROWS_WITH(interactive.process("? ((a b c) rdfs:comment d) and ((e f g) ~ negation)"), doctest::Contains("a condition operator (¬, ≈, ⁺, ∗) has neither"));
+            CHECK(any_output_contains(collector, "the library's own rdf"));
+        }
+    }
+    fs::remove_all(library);
+}
+
+// A Janet block names its variables as symbols, and a rule built from them
+// needs the same variable for each symbol. The import's own block began with
+// no variable and cleared the map of the block it executed within, so when
+// the first IRI came in the consequence of a rule, the symbols that the
+// consequence repeats from the condition named new variables. The parser
+// builds the rule of the module rdf-types in the same way, which the case on
+// that module holds.
+TEST_CASE("iri rows: rdf imported inside a Janet block leaves the block its variables")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    process_lines(interactive, R"(%
+(zelph/fact (zelph/fact 'X "p" 'Y) "=>" (zelph/fact 'Y (zelph/iri "http://example.org/q") 'X))
+%
+a p b
+)");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(answers(collector, interactive, "b <http://example.org/q> X") == std::vector<std::string>{"b <http://example.org/q> a"});
+}
+
+// A command runs in every state of the reader, even within an open `%` block,
+// where the reader gathers code until the closing `%`. The module's own `%`
+// would have closed that block and run the collected code, and the module's
+// code would have been read as statements: the block remains open throughout
+// the import, and its code runs when the block concludes.
+TEST_CASE("iri rows: rdf imported by a command inside an open Janet block leaves the block open")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    process_lines(interactive, R"(%
+(def answer 41)
+.name <http://www.wikidata.org/entity/Q42> en douglas
+(zelph/out (string "the answer is " (+ answer 1)))
+%
+)");
+    CHECK(any_output_contains(collector, "the answer is 42"));
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(interactive.graph()->get_node("douglas", "en") == interactive.graph()->get_node("Q42", "wikidata"));
+}
+
+// A `%(` expression may extend across lines, and Janet's reader keeps what it
+// has read of them until the expression closes. A command between those
+// lines runs alongside the expression, and the end of the module that its
+// first IRI imported dropped the reader: the next line of the expression went
+// to no reader, and the session crashed. A module whose own `%(` expression
+// extends across lines, as one from a library that ZELPH_STDLIB names may,
+// replaced the reader as well. The expression remains open across the import,
+// and its code runs once it closes.
+TEST_CASE("iri rows: rdf imported by a command between the lines of a % expression leaves the expression open")
+{
+    const auto library = fs::temp_directory_path() / "zelph_iri_display_expression";
+    fs::create_directories(library);
+    std::ofstream(library / "rdf.zph") << ".provides rdf\n%(zelph/out\n  \"the library's own rdf\")\n";
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        const std::string           lines = "%(zelph/out (string \"the answer is \" (+ 1\n.name <http://www.wikidata.org/entity/Q42> en douglas\n41)))";
+
+        SUBCASE("rdf of the standard library")
+        {
+            process_lines(interactive, lines);
+            CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+        }
+
+        SUBCASE("rdf with an expression of its own across lines")
+        {
+            const ScopedEnvironment environment({{"ZELPH_STDLIB", library.string()}});
+            process_lines(interactive, lines);
+            CHECK(any_output_contains(collector, "the library's own rdf"));
+        }
+
+        CHECK(any_output_contains(collector, "the answer is 42"));
+        CHECK_FALSE(interactive.is_accumulating());
+    }
+    fs::remove_all(library);
+}
+
+// A statement can extend across multiple lines, and a command between them
+// leaves it unfinished. The module's lines are read beside the statement
+// rather than being added to its end, and the end of the module leaves the
+// statement to the line instead of dispatching it as an input that ends
+// unfinished.
+TEST_CASE("iri rows: rdf imported by a command inside an unfinished statement leaves the statement unfinished")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    process_lines(interactive, "(a p\n.name <http://www.wikidata.org/entity/Q42> en douglas\nb) q c");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(interactive.graph()->get_node("douglas", "en") == interactive.graph()->get_node("Q42", "wikidata"));
+    CHECK(answers(collector, interactive, "(a p b) q X") == std::vector<std::string>{"(a p b) q c"});
+}
+
+// The Janet blocks of a session share one environment, and the names that a
+// script defines there are its own. The module rdf, imported in the middle of
+// the script by its first IRI, defined the names of its block there too, so a
+// script that had defined `rows` found the rows of the module in it after its
+// first IRI, and the import set the arguments of the module, (dyn :args), in
+// the environment as well. No existing name in the environment is altered, and
+// no new name is added.
+TEST_CASE("iri rows: rdf imported by the first IRI leaves the Janet environment of the session as it was")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    process_lines(interactive, R"(%(def rows @[1 2 3])
+%(def entity-id "mine")
+%(def names-before (keys (curenv)))
+<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+)");
+    REQUIRE(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(janet_value(collector, interactive, "rows") == "@[1 2 3]");
+    CHECK(janet_value(collector, interactive, "entity-id") == "\"mine\"");
+    CHECK(janet_value(collector, interactive, "(filter |(not (index-of $ names-before)) (keys (curenv)))") == "@[]");
+}
+
+// A script named on the command line reads its arguments as (dyn :args). The
+// import of a module hands the module arguments of its own, and the module that
+// the first IRI of the script imported left the script without its arguments
+// from that line onward: those arguments remain the script's.
+TEST_CASE("iri rows: rdf imported by the first IRI of a script leaves the script its arguments")
+{
+    const auto                  script = write_file("arguments.zph", "%(zelph/out (string \"before: \" (string/join (dyn :args) \" \")))\n"
+                                                                     "<http://example.org/x> p o\n"
+                                                                     "%(zelph/out (string \"after: \" (string/join (dyn :args) \" \")))\n");
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process_file(script.string(), {"first", "second"});
+    fs::remove(script);
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(any_output_contains(collector, "before: first second"));
+    CHECK(any_output_contains(collector, "after: first second"));
+}
+
+// What a line asserts is the input whose deductions a session shows. The
+// import of a module drops the input that its own line captured, which for
+// `.import` is command syntax: here it would have dropped the statement that
+// brought the first IRI, and the deduction that follows from it would have
+// been withheld.
+TEST_CASE("iri rows: rdf imported in the middle of a statement keeps the statement's input, and its deductions show")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process("(X p Y) => (Y r X)");
+
     collector.clear();
-    interactive.process(".import rdf");
-    CHECK(graph->namespace_rows() == rows);
-    CHECK(graph->count() == before);
-    CHECK_FALSE(any_event_contains(collector, "Note:"));
+    interactive.process("a p <http://example.org/b>");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(any_deduction_of(collector, "<http://example.org/b> r a"));
+}
+
+// A module that an `.import` brings while auto-run is on owes the session the
+// run it postponed, which it performs upon completion. Imported in the middle
+// of a line, it would run inference there, before the line had written what
+// it writes: the line runs once, at its own end.
+TEST_CASE("iri rows: rdf imported in the middle of a line runs no inference of its own")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    REQUIRE(interactive.is_auto_run_active());
+
+    const auto runs = interactive.graph()->completed_runs();
+    interactive.process("a p <http://example.org/b>");
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(interactive.graph()->completed_runs() == runs + 1);
+}
+
+// A `?` line asserts its request, infers in a quiet pass, and then asks for
+// the value of the request. When it brings the first IRI of a session, rdf
+// is imported within the first pass, and both passes map the IRIs through
+// its rows: the line answers as it does after an `.import rdf`.
+TEST_CASE("iri rows: a ? line that brings the first IRI of a session answers as after .import rdf")
+{
+    const std::string rule     = "(X is-a Y) => ((X is-a Y) = Y)";
+    const std::string question = "? <http://www.wikidata.org/entity/Q42> is-a <http://www.wikidata.org/entity/Q5>";
+
+    std::vector<std::string> expected;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive imported(collector.sink());
+        imported.process(".import rdf");
+        imported.process(rule);
+        collector.clear();
+        imported.process(question);
+        expected = collect_answers(collector);
+    }
+    REQUIRE_FALSE(expected.empty());
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(rule);
+    collector.clear();
+    interactive.process(question);
+    CHECK(rows_in_force(*interactive.graph()) == specified_rows);
+    CHECK(collect_answers(collector) == expected);
+    CHECK(interactive.graph()->find_iri("http://www.wikidata.org/entity/Q42") == interactive.graph()->get_node("Q42", "wikidata"));
 }
 
 // The SPARQL front end keeps its own pair of lists and refrains from importing
@@ -874,8 +1371,11 @@ TEST_CASE("iri rows: importing sparql registers no row")
 // `rdf:type` into an instance of the class. Without this module, the two
 // relations remain separate. The rule is expressed using a predeclared
 // prefix, ensuring it refers to the same node across every session
-// language, and the module registers no row and leaves the session
-// language alone.
+// language, and the module leaves the session language alone. Its rule
+// writes the first IRI of the session, so the rows of rdf come in the
+// middle of building the rule, whose variables stay its own: a variable
+// that the consequence named anew would leave the rule with nothing to
+// derive.
 TEST_CASE("iri rows: the module rdf-types makes an rdf:type statement a statement over ~")
 {
     const std::string type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -898,7 +1398,7 @@ TEST_CASE("iri rows: the module rdf-types makes an rdf:type statement a statemen
         {
             interactive.process(".import rdf-types");
             CHECK(graph->get_lang() == lang);
-            CHECK(rows_in_force(*graph) == std::set<std::tuple<std::string, std::string, std::string>>{{"https://zelph.org/ns#", "zelph", "zelph:"}});
+            CHECK(rows_in_force(*graph) == specified_rows);
 
             process_lines(interactive, "alice rdf:type Person\n<http://example.org/bob> <" + type + "> <http://example.org/Agent>\n.run");
             CHECK(answers(collector, interactive, "alice ~ X") == std::vector<std::string>{"alice ~ Person"});
@@ -1405,7 +1905,9 @@ TEST_CASE("iri commands: the help of .name says that the node of an IRI is creat
 // refused for any other. It also gives the rule for the text behind a
 // prefix in full, specifying the two characters that cannot begin it, and
 // states what a token is when its prefix is not in force, rather than
-// what it was.
+// what it was. It says that the session automatically imports the module
+// rdf, ensuring that a reader does not interpret `.import rdf` as a line that
+// every script must start with.
 TEST_CASE("iri commands: the help of .prefix says whom the prefix zelph: belongs to and what a local name is")
 {
     zelph::io::OutputCollector  collector;
@@ -1418,6 +1920,9 @@ TEST_CASE("iri commands: the help of .prefix says whom the prefix zelph: belongs
     CHECK_FALSE(any_output_contains(collector, "always named"));
     CHECK_FALSE(any_output_contains(collector, "Every other IRI is a node named by the full IRI"));
     CHECK(any_output_contains(collector, "also behind a .new or"));
+    CHECK(any_output_contains(collector, "imports rdf by itself before the first IRI of a network, so a script"));
+    CHECK(any_output_contains(collector, "another name is refused, and rdf leaves such a row out, with a note."));
+    CHECK_FALSE(any_output_contains(collector, "(.import rdf)"));
 }
 
 // An IRI is expressed within angle brackets in each session language, and
@@ -1562,6 +2067,39 @@ TEST_CASE("iri interfaces: zelph/namespace registers a row that maps from then o
         CHECK(graph->namespace_rows() == rows);
         CHECK(graph->count() == count);
     }
+}
+
+// A module registers its rows as a list, just as rdf does, and a loaded
+// network may stand against some of them. The list leaves those out and
+// returns them, each with its parts, the number of nodes it would have
+// renamed and the first of their IRIs, so that the module can name them;
+// the single form refuses such a row with its error. A list whose rows are
+// not lists of four texts is refused as a whole, before any row enters the
+// table.
+TEST_CASE("iri interfaces: zelph/namespace takes a list of rows and returns those it leaves out")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process("x p <http://example.org/people/alice>");
+
+    interactive.process(R"(%(def left-out (zelph/namespace [["http://example.org/people/" "en" "person:" "[a-z]+"] ["http://example.org/things/" "en" "thing:" "[a-z]+"]])))");
+    CHECK(janet_value(collector, interactive, "(length left-out)") == "1");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :namespace])") == "\"http://example.org/people/\"");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :language])") == "\"en\"");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :name-prefix])") == "\"person:\"");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :pattern])") == "\"[a-z]+\"");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :count])") == "1");
+    CHECK(janet_value(collector, interactive, "(get-in left-out [0 :first])") == "\"http://example.org/people/alice\"");
+    CHECK(rows_in_force(*graph).count({"http://example.org/things/", "en", "thing:"}) == 1);
+    CHECK(rows_in_force(*graph).count({"http://example.org/people/", "en", "person:"}) == 0);
+
+    CHECK_THROWS_WITH(interactive.process(R"(%(zelph/namespace "http://example.org/people/" "en" "person:" "[a-z]+"))"),
+                      doctest::Contains("is not registered: this network holds a node whose IRI the row would map onto another name."));
+    CHECK_THROWS_WITH(interactive.process(R"(%(zelph/namespace [["http://example.org/other/" "en" "o:" "[a-z]+"] ["http://example.org/more/" "en"]]))"),
+                      doctest::Contains("row 1 of the list is not a list of four texts"));
+    CHECK_THROWS_WITH(interactive.process(R"(%(zelph/namespace "http://example.org/other/"))"), doctest::Contains("a single argument is a list of rows"));
+    CHECK(rows_in_force(*graph).count({"http://example.org/other/", "en", "o:"}) == 0);
 }
 
 // A statement hands an IRI to zelph/fact and the other functions of a

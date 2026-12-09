@@ -630,6 +630,61 @@ void ScriptEngine::clear_scoped_variables()
     _pImpl->clear_scoped_variables();
 }
 
+void ScriptEngine::set_line_aside(const std::function<void()>& run)
+{
+    struct Aside
+    {
+        ScriptEngine&                        engine;
+        std::map<std::string, network::Node> variables;
+        bool                                 preloaded = false;
+        JanetParser*                         reader    = nullptr;
+        Janet                                args      = janet_wrap_nil();
+
+        explicit Aside(ScriptEngine& owner) : engine(owner)
+        {
+            Impl& impl = *engine._pImpl;
+            {
+                std::lock_guard<std::mutex> lock(impl._state_mutex);
+                variables = std::exchange(impl._scoped_variables, {});
+                preloaded = std::exchange(impl._scoped_vars_preloaded, false);
+            }
+
+            // The reader stays rooted while it is set aside, and the
+            // arguments are rooted, since the import takes them out of the
+            // environment.
+            reader = std::exchange(impl._inline_reader, nullptr);
+            args   = janet_table_rawget(impl._janet_env, janet_ckeywordv("args"));
+            if (!janet_checktype(args, JANET_NIL)) janet_gcroot(args);
+        }
+        ~Aside()
+        {
+            Impl& impl = *engine._pImpl;
+            {
+                std::lock_guard<std::mutex> lock(impl._state_mutex);
+                impl._scoped_variables      = std::move(variables);
+                impl._scoped_vars_preloaded = preloaded;
+            }
+
+            // A module that ended inside a `%` expression of its own, as one
+            // that fails can, leaves a reader of its own.
+            engine.drop_inline_janet();
+            impl._inline_reader = reader;
+
+            if (janet_checktype(args, JANET_NIL))
+                janet_table_remove(impl._janet_env, janet_ckeywordv("args"));
+            else
+            {
+                janet_table_put(impl._janet_env, janet_ckeywordv("args"), args);
+                janet_gcunroot(args);
+            }
+        }
+        Aside(const Aside&)            = delete;
+        Aside& operator=(const Aside&) = delete;
+    } const aside(*this);
+
+    run();
+}
+
 void ScriptEngine::discard_compiled_nets()
 {
     _pImpl->_neural_nets.retire_all();

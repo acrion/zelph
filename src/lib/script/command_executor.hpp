@@ -152,6 +152,23 @@ namespace zelph::console
                                 ScriptRole                      role       = ScriptRole::Module,
                                 std::size_t                     lines_done = 0) const;
 
+        // Imports the module rdf for the engine, which asks for it before the
+        // namespace table of a network is first asked about an IRI or given a
+        // row (Zelph::set_namespace_preparation): as `.import rdf` imports it,
+        // without the line that announces the file, but from the standard
+        // library alone, and not at all when the module, or one providing its
+        // id, has already been imported. Answers whether the table is prepared,
+        // which it is not during the import of a module providing the id. The
+        // engine asks in the middle of a line -- a statement, a command, a call
+        // from Janet, a rule under construction -- so the module's lines run
+        // alongside that line: what the line has collected and not yet run, the
+        // variables of its statement or block, the reader of an open `%`
+        // expression, the arguments of the script, and its input capture are
+        // set aside meanwhile and restored, the run that auto-run owes a module
+        // is left to the line, and the quiet pass of a `?` line does not
+        // silence the module.
+        bool import_rdf();
+
         // Non-copyable due to internal state references
         CommandExecutor(const CommandExecutor&)            = delete;
         CommandExecutor& operator=(const CommandExecutor&) = delete;

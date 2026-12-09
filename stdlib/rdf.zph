@@ -15,6 +15,12 @@
 # It is present here too, ensuring this file lists every row; registering a
 # row a second time has no effect.
 #
+# A script does not need to import this module: the session imports it
+# before the first IRI of a network is mapped, ensuring that an IRI names
+# the identical node across every script, and an .import rdf following that
+# has no effect. A module that provides the id rdf takes its place there as
+# well.
+#
 # A row is (zelph/namespace namespace language name-prefix pattern). The
 # pattern must match the whole local name, which is the portion that comes
 # after the namespace in an IRI. It knows single characters, classes
@@ -24,41 +30,59 @@
 .provides rdf
 
 %
-# An entity id is one of the letters followed by a number, with no leading
-# zero, and for a form or a sense of a lexeme, a second such number placed
-# after -F or -S. A property id is the P among them.
-(def- entity-id "[QPE][1-9][0-9]*|L[1-9][0-9]*(-[FS][1-9][0-9]*)?")
-(def- property-id "P[1-9][0-9]*")
-(def- lower-hex "[0-9a-f]+")
+# The definitions are local to this block: the session imports the module
+# in the middle of a script, into the Janet environment that the blocks of
+# the script share, and the names of the script stay as it left them.
+(do
+  # An entity id is one of the letters followed by a number, with no leading
+  # zero, and for a form or a sense of a lexeme, a second such number placed
+  # after -F or -S. A property id is the P among them.
+  (def entity-id "[QPE][1-9][0-9]*|L[1-9][0-9]*(-[FS][1-9][0-9]*)?")
+  (def property-id "P[1-9][0-9]*")
+  (def lower-hex "[0-9a-f]+")
 
-# Wikidata's rows take the prefixes from Wikidata's native Turtle output as
-# name prefixes. Two of them map onto the bare id: wd:P31 and wdt:P31 are a
-# single node, the sole node a property has within a network built from the
-# JSON dump. The longest namespace that an IRI begins with determines its
-# row, regardless of the sequence in which the rows stand here.
-(def- rows
-  [["http://www.wikidata.org/entity/" "wikidata" "" entity-id]
-   ["http://www.wikidata.org/prop/direct/" "wikidata" "" property-id]
-   ["http://www.wikidata.org/prop/direct-normalized/" "wikidata" "wdtn:" property-id]
-   ["http://www.wikidata.org/prop/" "wikidata" "p:" property-id]
-   ["http://www.wikidata.org/prop/statement/" "wikidata" "ps:" property-id]
-   ["http://www.wikidata.org/prop/statement/value/" "wikidata" "psv:" property-id]
-   ["http://www.wikidata.org/prop/statement/value-normalized/" "wikidata" "psn:" property-id]
-   ["http://www.wikidata.org/prop/qualifier/" "wikidata" "pq:" property-id]
-   ["http://www.wikidata.org/prop/qualifier/value/" "wikidata" "pqv:" property-id]
-   ["http://www.wikidata.org/prop/qualifier/value-normalized/" "wikidata" "pqn:" property-id]
-   ["http://www.wikidata.org/prop/reference/" "wikidata" "pr:" property-id]
-   ["http://www.wikidata.org/prop/reference/value/" "wikidata" "prv:" property-id]
-   ["http://www.wikidata.org/prop/reference/value-normalized/" "wikidata" "prn:" property-id]
-   ["http://www.wikidata.org/prop/novalue/" "wikidata" "wdno:" property-id]
-   ["http://www.wikidata.org/entity/statement/" "wikidata" "wds:" "[A-Za-z0-9_-]+"]
-   ["http://www.wikidata.org/reference/" "wikidata" "wdref:" lower-hex]
-   ["http://www.wikidata.org/value/" "wikidata" "wdv:" lower-hex]
-   ["http://wikiba.se/ontology#" "wikidata" "wikibase:" "[A-Za-z0-9]+"]
-   ["https://www.wikidata.org/wiki/Special:EntityData/" "wikidata" "data:" entity-id]
-   ["https://zelph.org/ns/wikidata/full-value/" "wikidata" "fv:" property-id]
-   ["https://zelph.org/ns#" "zelph" "zelph:" "[A-Za-z0-9-]+"]])
+  # Wikidata's rows take the prefixes from Wikidata's native Turtle output as
+  # name prefixes. Two of them map onto the bare id: wd:P31 and wdt:P31 are a
+  # single node, the sole node a property has within a network built from the
+  # JSON dump. The longest namespace that an IRI begins with determines its
+  # row, regardless of the sequence in which the rows stand here.
+  (def rows
+    [["http://www.wikidata.org/entity/" "wikidata" "" entity-id]
+     ["http://www.wikidata.org/prop/direct/" "wikidata" "" property-id]
+     ["http://www.wikidata.org/prop/direct-normalized/" "wikidata" "wdtn:" property-id]
+     ["http://www.wikidata.org/prop/" "wikidata" "p:" property-id]
+     ["http://www.wikidata.org/prop/statement/" "wikidata" "ps:" property-id]
+     ["http://www.wikidata.org/prop/statement/value/" "wikidata" "psv:" property-id]
+     ["http://www.wikidata.org/prop/statement/value-normalized/" "wikidata" "psn:" property-id]
+     ["http://www.wikidata.org/prop/qualifier/" "wikidata" "pq:" property-id]
+     ["http://www.wikidata.org/prop/qualifier/value/" "wikidata" "pqv:" property-id]
+     ["http://www.wikidata.org/prop/qualifier/value-normalized/" "wikidata" "pqn:" property-id]
+     ["http://www.wikidata.org/prop/reference/" "wikidata" "pr:" property-id]
+     ["http://www.wikidata.org/prop/reference/value/" "wikidata" "prv:" property-id]
+     ["http://www.wikidata.org/prop/reference/value-normalized/" "wikidata" "prn:" property-id]
+     ["http://www.wikidata.org/prop/novalue/" "wikidata" "wdno:" property-id]
+     ["http://www.wikidata.org/entity/statement/" "wikidata" "wds:" "[A-Za-z0-9_-]+"]
+     ["http://www.wikidata.org/reference/" "wikidata" "wdref:" lower-hex]
+     ["http://www.wikidata.org/value/" "wikidata" "wdv:" lower-hex]
+     ["http://wikiba.se/ontology#" "wikidata" "wikibase:" "[A-Za-z0-9]+"]
+     ["https://www.wikidata.org/wiki/Special:EntityData/" "wikidata" "data:" entity-id]
+     ["https://zelph.org/ns/wikidata/full-value/" "wikidata" "fv:" property-id]
+     ["https://zelph.org/ns#" "zelph" "zelph:" "[A-Za-z0-9-]+"]])
 
-(each [namespace language name-prefix pattern] rows
-  (zelph/namespace namespace language name-prefix pattern))
+  # The rows are registered together. A loaded network may hold nodes named
+  # by IRIs that a row would otherwise map onto other names, since it was
+  # built without that row; the row is then left out for this network, the
+  # IRIs continue to name those nodes, and a note names each such row with
+  # the first of its nodes and their number.
+  (def left-out (zelph/namespace rows))
+  (unless (empty? left-out)
+    (zelph/out
+      (string "Note: this network holds nodes whose IRIs the rows of the module rdf for "
+              (string/join (map |(string "<" ($ :namespace) "> (" ($ :count) (if (= 1 ($ :count)) " node" " nodes")
+                                         ", the first <" ($ :first) ">)")
+                                left-out)
+                           ", ")
+              " would map onto other names, so "
+              (if (= 1 (length left-out)) "this row is" "these rows are")
+              " left out and those IRIs keep naming the nodes they name."))))
 %

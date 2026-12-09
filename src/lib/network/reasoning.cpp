@@ -1710,6 +1710,18 @@ void Reasoning::suppress_input_capture(const bool on)
     }
 }
 
+bool Reasoning::hold_input_capture()
+{
+    ++_capture_suppress_depth;
+    return std::exchange(_capturing, false);
+}
+
+void Reasoning::resume_input_capture(const bool capturing)
+{
+    if (_capture_suppress_depth > 0) --_capture_suppress_depth;
+    if (capturing) _capturing = true;
+}
+
 void Reasoning::clear_input_focus()
 {
     _input_focus.clear();

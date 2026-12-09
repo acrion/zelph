@@ -123,6 +123,32 @@ namespace zelph
         // that remains, so it leaves this flag alone.
         bool _resolving_command = false;
 
+        // The tree that the grammar reads from a text (zelph-safe-parse),
+        // rooted for as long as this object exists. A walk over the tree asks
+        // the namespace table about the IRIs it meets, the first such
+        // question of a network imports the module rdf, and the Janet code
+        // of the module may collect garbage; the tree is otherwise reachable
+        // only through the fiber that produced it, which is no longer rooted
+        // once the parse returns. Every walk receives its tree from here,
+        // and this is the only place where the grammar is invoked.
+        class ParsedText
+        {
+        public:
+            ParsedText(const Impl& impl, const std::string& text);
+            ~ParsedText();
+            ParsedText(const ParsedText&)            = delete;
+            ParsedText& operator=(const ParsedText&) = delete;
+
+            // The tree, or null when the grammar does not read the text.
+            const JanetArray* tree() const
+            {
+                return _tree;
+            }
+
+        private:
+            const JanetArray* _tree = nullptr;
+        };
+
         // Save/restore around a nested evaluation (an .import inside a block, a
         // keyword handler): a plain assignment would leak the inner context.
         struct BlockScope

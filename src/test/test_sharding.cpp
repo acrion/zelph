@@ -1126,46 +1126,6 @@ TEST_CASE("sharding: a .bin without a chunk directory loads through a manifest a
 // shell or, on Windows, directly.
 namespace
 {
-    // Sets environment variables for the scope of a single test and reinstates
-    // their prior values afterwards.
-    class ScopedEnvironment
-    {
-    public:
-        explicit ScopedEnvironment(const std::vector<std::pair<std::string, std::string>>& values)
-        {
-            for (const auto& [name, value] : values)
-            {
-                const char* before = std::getenv(name.c_str());
-                _before.emplace_back(name, before == nullptr ? std::nullopt : std::optional<std::string>(before));
-                set(name, value);
-            }
-        }
-        ~ScopedEnvironment()
-        {
-            for (const auto& [name, before] : _before)
-                set(name, before);
-        }
-        ScopedEnvironment(const ScopedEnvironment&)            = delete;
-        ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
-
-    private:
-        // Assigns a value to a variable, or removes it. The C runtime on
-        // Windows removes a variable when it is given the empty value.
-        static void set(const std::string& name, const std::optional<std::string>& value)
-        {
-#if defined(_WIN32)
-            _putenv_s(name.c_str(), value ? value->c_str() : "");
-#else
-            if (value)
-                setenv(name.c_str(), value->c_str(), 1);
-            else
-                unsetenv(name.c_str());
-#endif
-        }
-
-        std::vector<std::pair<std::string, std::optional<std::string>>> _before;
-    };
-
     // The environment for a load straight from the repository: the cache is a
     // directory specific to the test, and the program started in the place of
     // curl is this test binary, which serves the files located under

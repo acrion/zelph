@@ -518,7 +518,10 @@ TEST_CASE("iri nodes: rdfs:label is the node of its full IRI under every session
 // within the `zelph` language. When typed under `.lang en` before the prefix
 // `zelph:` was predeclared, the token served as an English name for a node of
 // its own, and a rule written with it silently never fired: the flaw that the
-// specification names and the predeclared prefix removes.
+// specification names and the predeclared prefix removes. A session that
+// compares numbers writes it without any additional IRI, and its IRI lies
+// within the engine's own namespace, so it brings no module: the namespace
+// table holds the engine's row exclusively thereafter.
 TEST_CASE("iri nodes: zelph:lt typed under .lang en is the engine's comparison, and a rule written with it fires")
 {
     zelph::io::OutputCollector  collector;
@@ -535,6 +538,7 @@ b v &5
     CHECK(janet_value(collector, interactive, R"((zelph/exists "b" "below" "a"))") == "false");
     CHECK(named(interactive, "zelph:lt", "en") == 0);
     CHECK(named(interactive, "zelph:lt", "zelph") != 0);
+    CHECK(interactive.graph()->namespace_rows().size() == 1);
 }
 
 // The prefix `zelph:` belongs to the engine, and a script does not introduce
@@ -1388,7 +1392,9 @@ p:P2738 q x
 // subsequently writes no IRI still counts the same. The count alone does not
 // notice a node that is created too early, at the start of the session, when
 // the script later creates that node anyway; the ids of the first and the last
-// node of the script do.
+// node of the script do. Printing the quoted names that begin like a prefixed
+// name asks the table whether they would read back, which imports nothing:
+// the script alone leaves the engine's row as the sole one.
 TEST_CASE("iri nodes: a session without RDF creates the nodes it created before, and declaring prefixes adds none")
 {
     zelph::io::OutputCollector  collector;
@@ -1407,6 +1413,8 @@ TEST_CASE("iri nodes: a session without RDF creates the nodes it created before,
     {
         process_lines(interactive, script_without_rdf);
         as_before();
+        CHECK(any_output_contains(collector, "zz:top q \"rdf:type\""));
+        CHECK(graph->namespace_rows().size() == 1);
     }
 
     SUBCASE("behind .prefix, zelph/prefix and .import rdf")

@@ -251,22 +251,32 @@ extern "C"
        zelph/namespace), that is the node named by the row within its language,
        as `http://www.wikidata.org/entity/Q42` is the node named `Q42` in
        `wikidata`; otherwise, it is the node named by the full IRI in the
-       language `<iri>`. An IRI never is a core node, and an IRI from the
+       language `<iri>`. On the engine's thread, the first call with an IRI
+       outside `https://zelph.org/ns#` imports the module `rdf` from the
+       standard library, which is how a program has the module imported, and
+       a program that uses IRIs makes the standard library reachable: as the
+       directory `stdlib` beside its executable, or through ZELPH_STDLIB. An
+       IRI never is a core node, and an IRI from the
        namespace `https://zelph.org/ns#`, which belongs to the engine, is
        either a name within the engine's vocabulary or is refused. `iri`
        denotes the absolute IRI without angle brackets, and a text that is
        none is refused.
        On a thread distinct from the engine's, the node is only looked up, and
        an IRI without a node is refused there, just as zelph_resolve refuses a
-       name. */
+       name; such a call never imports the module and reads the table as it
+       stands. */
     ZELPH_EXPORT int32_t zelph_iri(zelph_engine* engine, const char* iri, zelph_node* out_node);
 
     /* The canonical IRI of `node`, or null in *out_iri when the node has none:
        its name in the language `<iri>`, or the namespace of a row followed by
        the rest of the name in the row's language. zelph_iri gives the node
        again for it. When multiple IRIs name the node, the one that comes first
-       in the order of its bytes. It only reads, thus it is permitted on every
-       thread. Free the result using zelph_string_free. */
+       in the order of its bytes. It reads the graph, thus it is permitted on
+       every thread. On the engine's thread, a call for a named node that is
+       not a core node imports the module `rdf` if nothing has imported it
+       yet, and a call for any other node imports nothing: a program has the
+       module imported with zelph_iri. Free the result using
+       zelph_string_free. */
     ZELPH_EXPORT int32_t zelph_iri_of(zelph_engine* engine, zelph_node node, char** out_iri);
 
     /* The kind of `node`, one of the zelph_kind values. Reads the identifier

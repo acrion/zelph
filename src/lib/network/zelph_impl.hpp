@@ -559,9 +559,19 @@ namespace zelph::network
             return _namespaces;
         }
 
+        // The session's preparation of the table
+        // (Zelph::set_namespace_preparation), the thread on which it runs,
+        // and whether it ran for the table in force. Only that thread sets
+        // the flag, and solely before the first question that needs it; a
+        // question from a different thread reads it and nothing else.
+        std::function<bool()> _prepare_namespaces;
+        std::thread::id       _preparing_thread;
+        std::atomic<bool>     _namespaces_prepared{false};
+
         // The table with which a new network begins, and the one from
         // which a load starts before it enters the rows recorded by its
         // file: the row of the engine's own vocabulary and nothing else.
+        // The table is prepared again before its first question.
         void reset_namespaces();
 
         // Enters the rows a file recorded: each takes the place of a row

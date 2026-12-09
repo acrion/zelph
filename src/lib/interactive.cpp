@@ -112,6 +112,15 @@ public:
             [this](const std::string& path, const std::vector<std::string>& args)
             { _command_executor->import_file(path, args); });
 
+        // The rows of the module rdf come with the first IRI of a network:
+        // before the namespace table is first asked about an IRI, or given a
+        // row, the session imports the module, ensuring that an IRI names the
+        // same node in every script without an `.import rdf`
+        // (Zelph::set_namespace_preparation).
+        _n->set_namespace_preparation(
+            [this]
+            { return _command_executor->import_rdf(); });
+
         // zelph/save and zelph/load delegate to the same implementation as
         // the .save/.load commands (including all checks and side effects).
         // Passing a pre-tokenized command vector (instead of a raw line
@@ -617,7 +626,10 @@ void console::Interactive::process(std::string line) const
         // forms without a "!", although the simplifier's rule that simp is
         // single-valued had fired. The echo of the internal rewritten query is
         // suppressed in both passes through quiet_depth -- the user observes
-        // only the Answer lines and the findings.
+        // only the Answer lines and the findings. The module rdf, which the
+        // first IRI of a network imports, reports through the handler that
+        // pass 1 replaced (CommandExecutor::import_rdf): the note on the rows
+        // it leaves out is for the session to read.
         {
             const size_t q = complete_stmt.find_first_not_of(" \t\r\n");
             if (q != std::string::npos && complete_stmt[q] == '?'
@@ -680,10 +692,14 @@ void console::Interactive::process(std::string line) const
                     struct QuietOutput
                     {
                         network::Reasoning* n;
+                        ReplState&          s;
                         io::OutputHandler   original;
-                        explicit QuietOutput(network::Reasoning* r, const bool contradictions)
+                        io::OutputHandler   outer;
+                        QuietOutput(network::Reasoning* r, ReplState& st, const bool contradictions)
                             : n(r)
+                            , s(st)
                             , original(r->get_output_handler())
+                            , outer(std::exchange(st.quieted_output, original))
                         {
                             n->set_output_handler(
                                 [orig = original](const io::OutputEvent& event)
@@ -701,8 +717,9 @@ void console::Interactive::process(std::string line) const
                         {
                             n->set_contradictions_printed(false);
                             n->set_output_handler(std::move(original));
+                            s.quieted_output = std::move(outer);
                         }
-                    } quiet_out{_pImpl->_n.get(), state->deduction_mode != DeductionMode::Off};
+                    } quiet_out{_pImpl->_n.get(), *state, state->deduction_mode != DeductionMode::Off};
 
                     // The REQUEST itself is asserted first, not merely
                     // materialized as the subject of the rewritten query.

@@ -9,12 +9,11 @@ The two sources:
 
 Everything below constitutes specified behaviour, except where a sentence says "today". The Turtle quoted is authentic: exports from `Special:EntityData`, pinned by revision and fetched on 23 November 2026, abbreviated where indicated by the sentence preceding them. The rules for the export were checked against Wikibase’s source at commit `5c00631` from 22 November 2026; a port of its date cleaners and value hashes reproduced all 144 date literals and all 178 full value nodes from nine such exports (measured on 23 November 2026).
 
-The boxes write what the mapping produces from the quoted triples as a script under `.lang zelph` does with Wikidata’s prefixes declared, similar to the [checks](checks.md#what-the-checks-share). A prefixed name arrives at the node that the [namespace table](iris.md#the-rows) gives its IRI: `wd:P569` and `wdt:P569` are both the node `P569` in `wikidata`, `psv:P569` the node named `psv:P569`; an IRI lacking a corresponding row, such as that of a web page, is the node of its full IRI in the IRI language `<iri>`.
+The boxes write what the mapping produces from the quoted triples as a script under `.lang zelph` does with Wikidata’s prefixes declared, similar to the [checks](checks.md#what-the-checks-share). A prefixed name arrives at the node that the [namespace table](iris.md#the-rows) gives its IRI, through the rows of the module `rdf`, which the session imports before the first IRI: `wd:P569` and `wdt:P569` are both the node `P569` in `wikidata`, `psv:P569` the node named `psv:P569`; an IRI lacking a corresponding row, such as that of a web page, is the node of its full IRI in the IRI language `<iri>`.
 
 !!! example "Specified – not yet implemented"
 
     ```
-    .import rdf
     .prefix wd: <http://www.wikidata.org/entity/>
     .prefix wdt: <http://www.wikidata.org/prop/direct/>
     .prefix p: <http://www.wikidata.org/prop/>

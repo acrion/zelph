@@ -81,7 +81,9 @@ namespace zelph::console
 #ifndef __EMSCRIPTEN__
         static std::vector<uint64_t> parse_node_id_list(const std::string& value, const std::string& label);
 #endif
-        std::size_t import_file(const std::string& file, const std::vector<std::string>& args = {}, ScriptRole role = ScriptRole::Module, std::size_t lines_done = 0) const;
+        // `announced`: whether a module prints the line "Importing file ...".
+        std::size_t import_file(const std::string& file, const std::vector<std::string>& args = {}, ScriptRole role = ScriptRole::Module, std::size_t lines_done = 0, bool announced = true) const;
+        bool        import_rdf();
 #ifndef __EMSCRIPTEN__
         void cmd_load(const std::vector<std::string>& cmd);
         // Executes `load`; refer to the definition to understand what a load

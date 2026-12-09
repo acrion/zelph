@@ -18,12 +18,11 @@ Each check yields a list of items, each accompanied by its justification: `.expl
     fv:P577 zelph:expand-objects zelph:interval
     ```
 
-**The session operates in `zelph` and reaches Wikidata via declared prefixes.** The standard library’s vocabulary (`interval`, `neg`, `zint`, `testprime`) comprises names from the language `zelph`, so the checks are typed under `.lang zelph`, the language a session initializes with. The nodes from Wikidata are reached through declared prefixes, which the [namespace table](iris.md#the-namespace-table) maps onto their names in `wikidata`:
+**The session operates in `zelph` and reaches Wikidata via declared prefixes.** The standard library’s vocabulary (`interval`, `neg`, `zint`, `testprime`) comprises names from the language `zelph`, so the checks are typed under `.lang zelph`, the language a session initializes with. The nodes from Wikidata are reached through declared prefixes, which the [namespace table](iris.md#the-namespace-table) maps onto their names in `wikidata` using the rows of the module `rdf`, imported by the session before the first IRI:
 
 !!! example "Specified – not yet implemented"
 
     ```
-    .import rdf
     .import decimal-arithmetic
     .import integer-arithmetic
     .import wikibase

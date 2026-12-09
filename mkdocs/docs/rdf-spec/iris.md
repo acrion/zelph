@@ -1,6 +1,6 @@
 # IRIs and the Namespace Table
 
-RDF identifies a resource via an IRI. zelph identifies a node through a name within a naming language. This page specifies how the two meet: each IRI is a named node, within a naming language of its own unless a table maps its namespace onto names already used by zelph networks. Of this page, the engine implements IRI nodes and the IRI language with the guards on its names, the namespace table with its three steps and the patterns of its rows, the rows of the module `rdf`, the module `rdf-types`, the reservation of the prefix `zelph:` for the engine, the record of the rows in a network and its `.bin`, the canonical IRI that `zelph/iri-of` answers, and the forms of an IRI in a script, on display, and in the functions for Janet, C, and Rust; the positions that an IRI node and a blank node take in a statement are implemented for statements written by a script, a rule, and a program. What depends on a reader of an RDF syntax, on a writer, or on the SPARQL front end is specified but not yet implemented, as is `zelph:lexical`. A sentence about the present engine says "today".
+RDF identifies a resource via an IRI. zelph identifies a node through a name within a naming language. This page specifies how the two meet: each IRI is a named node, within a naming language of its own unless a table maps its namespace onto names already used by zelph networks. Of this page, the engine implements IRI nodes and the IRI language with the guards on its names, the namespace table with its three steps and the patterns of its rows, the rows of the module `rdf` and its import before the first IRI of a network, the module `rdf-types`, the reservation of the prefix `zelph:` for the engine, the record of the rows in a network and its `.bin`, the canonical IRI that `zelph/iri-of` answers, and the forms of an IRI in a script, on display, and in the functions for Janet, C, and Rust; the positions that an IRI node and a blank node take in a statement are implemented for statements written by a script, a rule, and a program. What depends on a reader of an RDF syntax, on a writer, or on the SPARQL front end is specified but not yet implemented, as is `zelph:lexical`. A sentence about the present engine says "today".
 
 ## An IRI Is a Named Node
 
@@ -34,10 +34,9 @@ An IRI is mapped through three steps:
 2. **The local name must be compatible.** The rest of the IRI behind the namespace is the local name. If it matches the row’s pattern, the node is the one named by the combination of name prefix and local name within the row’s language.
 3. **Otherwise, the IRI language applies.** In the absence of a matching row, or when the local name is rejected by the row, the node is the one named by the full IRI in `<iri>`. The same holds whenever the resulting name would be empty or correspond to the spelling of a core node (`in`, `cons`, `nil`, `~`, and others): an IRI never lands on a core node.
 
-Step 2 is responsible for maintaining separation among IRIs. `http://www.wikidata.org/entity/p:P2738` fails to conform to the entity id pattern, thus it does not become the name `p:P2738`, which instead belongs to `http://www.wikidata.org/prop/P2738`. With the rows of the module `rdf`, the three steps give:
+Step 2 is responsible for maintaining separation among IRIs. `http://www.wikidata.org/entity/p:P2738` fails to conform to the entity id pattern, thus it does not become the name `p:P2738`, which instead belongs to `http://www.wikidata.org/prop/P2738`. With the rows of the module `rdf`, which the session imports before the first IRI of a network ([What a Network Records](#what-a-network-records)), the three steps give:
 
 ```
-zelph> .import rdf
 zelph> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
 Q42 P31 Q5
 zelph> <http://example.org/alice> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
@@ -48,7 +47,7 @@ Answer: Q42 P31 Q5
 Answer: <http://example.org/alice> P31 Q5
 ```
 
-Today the SPARQL front end does not rely on the table: `stdlib/sparql.zph` keeps two lists of its own, which it examines with the first matching entry taking precedence: `http://www.wikidata.org/entity/statement/X` becomes the name `statement/X`. An IRI not found within the lists becomes a name in the current session language, spelled identically to the IRI. The specified table replaces both lists. It lives in the standard-library module `rdf`, which `sparql`, `turtle`, and the command `.import-rdf` import, and it registers its rows with the engine, ensuring that the C++ readers, the script parser, and the SPARQL front end all map every IRI through the same set of rows. The module `rdf` and its rows are implemented, as is the mapping of every IRI that a script or a function for Janet, C, or Rust passes; `sparql` does not yet import `rdf`.
+Today the SPARQL front end does not rely on the table: `stdlib/sparql.zph` keeps two lists of its own, which it examines with the first matching entry taking precedence: `http://www.wikidata.org/entity/statement/X` becomes the name `statement/X`. An IRI not found within the lists becomes a name in the current session language, spelled identically to the IRI. The specified table replaces both lists. It lives in the standard-library module `rdf`, which registers its rows with the engine, ensuring that the C++ readers, the script parser, and the SPARQL front end all map every IRI through the same set of rows. The session imports the module before the table of a network is first asked about an IRI, so `sparql`, `turtle`, and the command `.import-rdf` reach its rows the way a script does ([What a Network Records](#what-a-network-records)). The module `rdf`, its rows, and that import are implemented, as is the mapping of every IRI that a script or a function for Janet, C, or Rust passes; `sparql` does not yet map an IRI through the table.
 
 ### The Pattern of a Row
 
@@ -93,7 +92,9 @@ An entity id is one of the letters followed by a number that lacks a leading zer
 
 Every vocabulary lacking a row keeps its full IRIs: `rdf:`, `rdfs:`, `xsd:`, `owl:`, `skos:`, `schema:`, `prov:`, `geo:` and any additional ones a source uses are nodes within the IRI language.
 
-A module registers a row via `(zelph/namespace namespace language name-prefix pattern)`. The language assigned to a row is reserved by this registration: no label may become a name within it ([Names](names.md#labels-that-do-not-become-names)).
+A module registers a row via `(zelph/namespace namespace language name-prefix pattern)`, and several rows at once via `(zelph/namespace rows)`, a list of such rows ([What a Network Records](#what-a-network-records)). The language assigned to a row is reserved by this registration: no label may become a name within it ([Names](names.md#labels-that-do-not-become-names)).
+
+The module that the first IRI of a network imports ([What a Network Records](#what-a-network-records)) comes from the standard library alone: from the directories in which `.import` looks after the working directory, among them the one that `ZELPH_STDLIB` names, and not from the working directory itself, since a file named `rdf.zph` there is no module that a script asked for. A script that replaces the module imports a module providing the id `rdf` before its first IRI, and an `.import rdf` typed by hand still finds a file in the working directory first, as `.import` does for every module. Where the standard library holds no module `rdf`, the line that brings the first IRI fails with an error that names the directories searched, and each subsequent IRI fails in the same way.
 
 ### Statement Nodes
 
@@ -118,20 +119,42 @@ No pair of rows other than the one in question shares names. For each remaining 
 
 The rows via which at least one node of a network was mapped are preserved within the network and saved in its `.bin` ([Storage](storage.md#records-in-the-header)), excluding the engine’s own row, which every engine holds built in. A loaded network therefore carries its rows along, and a session whose module `rdf` registers an additional row for a recorded namespace receives notification only once; the recorded row remains active for that network, since the same IRI must continue to denote the same node.
 
-For the same reason, a row is refused at registration, before its entry into the table, if the network holds a node whose IRI the table with that row would map to a name distinct from the one the node already carries: either a node named in `<iri>` within the namespace of the row, or a node named in the language of a recorded row with a shorter namespace, whose IRI falls under the namespace of the row. This applies equally when the row would replace an unused row within its namespace. The error names the first such node, ordered by the byte order of the IRIs, and indicates the total count. A row is therefore registered before the first IRI of its namespace is introduced into the network, and a script that relies on the rows of `rdf` imports the module at its beginning:
+**The rows of `rdf` come with the first IRI.** Before the namespace table of a network is asked for the first time about an IRI outside `https://zelph.org/ns#`, or is given a row, the engine calls back into the session, and the session imports the module `rdf` as `.import rdf` does, from the standard library alone ([The Rows](#the-rows)) and omitting the line that announces the file. Every path reaches the table through this single point: a statement, a command, `zelph/iri`, `zelph/iri-of`, the guard of the IRI language, `zelph/namespace`, the functions for C and Rust, and `.import-rdf`. `<http://www.wikidata.org/entity/Q42>` is thus the item `Q42` in every script, no script needs to begin with `.import rdf`, and a subsequent `.import rdf` has no effect. A name under `zelph:`, such as `zelph:lt`, does not trigger the import of the module, nor does printing a node, so a session without RDF imports nothing and creates no node for it ([Engine Requirements](engine.md#a-session-without-rdf-stays-as-it-is)). After `.new` and after a `.load`, the next such question imports the module again, for the new network. A module that provides the id `rdf` replaces it here as well: where such a module was imported, nothing else is, and if it fails during its import, the next IRI imports `rdf`. Only the engine’s thread performs the import; a question asked on another thread reads the table as it stands ([Storage](storage.md#programming-interfaces)).
+
+For the same reason that a recorded row remains, a row is refused at registration, before its entry into the table, if the network holds a node whose IRI the table with that row would map to a name distinct from the one the node already carries: either a node named in `<iri>` within the namespace of the row, or a node named in the language of a recorded row with a shorter namespace, whose IRI falls under the namespace of the row. This applies equally when the row would replace an unused row within its namespace. The error names the first such node, ordered by the byte order of the IRIs, and indicates the total count. A row is therefore registered before the first IRI of its namespace is introduced into the network, just as the rows of `rdf` are.
+
+Given a list of rows, `zelph/namespace` judges them together, in a single pass over the names of the network. A row that the network stands against is left out instead of refused: in that network, the IRIs of its namespace keep their names in `<iri>`, since an IRI continues to denote the same node, while the other rows of the list are registered. The list returns the rows it left out, each as a struct of its four parts with `:count`, the number of such nodes, and `:first`, the IRI of the first of them. The module `rdf` registers its rows this way and names the rows left out in one note, once per network, each with its first node and the number of nodes. A loaded network stands against a row where it was built without that row: by an engine whose module `rdf` lacked it, or in a session where a module providing the id `rdf` took the place of `rdf`. The line that brought the first IRI runs on after the note:
 
 ```
-zelph> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
-zelph> .import rdf
+zelph> .load iris.bin
 ...
-Error in line ".import rdf": Error in line "%": The row for the namespace
-"http://www.wikidata.org/entity/" (language 'wikidata', …) is not registered:
+zelph-> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+Note: this network holds nodes whose IRIs the rows of the module rdf for
+<http://www.wikidata.org/entity/> (2 nodes, the first
+<http://www.wikidata.org/entity/Q42>), <http://www.wikidata.org/prop/direct/> (1
+node, the first <http://www.wikidata.org/prop/direct/P31>) would map onto other
+names, so these rows are left out and those IRIs keep naming the nodes they name.
+<http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+zelph-> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> X
+Answer: <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+```
+
+A single row given to `zelph/namespace` is refused with the error:
+
+```
+zelph-> %(zelph/namespace "http://www.wikidata.org/entity/" "wikidata" "" "Q[1-9][0-9]*")
+...
+Error in line "%(zelph/namespace "http://www.wikidata.org/entity/" "wikidata" ""
+"Q[1-9][0-9]*")": The row for the namespace "http://www.wikidata.org/entity/"
+(language 'wikidata', name prefix '', pattern 'Q[1-9][0-9]*') is not registered:
 this network holds 2 nodes whose IRIs the row would map onto another name. The
 first of them is <http://www.wikidata.org/entity/Q42>, which carries the name of
 the IRI itself in the language "<iri>" and would get the name "Q42" in the
 language "wikidata". A row has to be registered before the first IRI of its
-namespace reaches the network: a script that uses the rows of a module imports
-it first, as in ".import rdf" at its beginning.
+namespace reaches the network: the rows of the module rdf come before the first
+IRI of a network, and a module with rows of its own is imported before the first
+IRI of its namespaces. Given a list of rows, zelph/namespace leaves out such a
+row and returns it.
 ```
 
 ## `rdf:type`

@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #pragma once
 
+#include "io/output.hpp"
 #include "platform/platform_utils.hpp"
 
 #include <cstddef>
@@ -231,6 +232,13 @@ namespace zelph::console
         // while > 0, the input echo is suppressed like inside imports.
         // Managed strictly by RAII in Interactive::process.
         int quiet_depth{0};
+
+        // While the quiet pass of a '?' line runs, the output handler that
+        // the pass replaced (Interactive::process); empty otherwise. A
+        // module imported during the pass reports through it
+        // (CommandExecutor::import_rdf): what the module says belongs to the
+        // session rather than to the pass.
+        io::OutputHandler quieted_output;
 
         // Something went wrong that the caller has to be able to notice
         // without reading the log. main() turns this into the process's exit

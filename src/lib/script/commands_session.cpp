@@ -56,6 +56,23 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 using namespace zelph;
 
+// The first of `variants` in the first directory of the zelph standard
+// library that holds one of them (platform::get_standard_library_paths), or
+// an empty text.
+static std::string find_in_standard_library(const std::vector<std::filesystem::path>& variants)
+{
+    for (const auto& base : platform::get_standard_library_paths())
+    {
+        for (const auto& v : variants)
+        {
+            std::error_code             ec;
+            const std::filesystem::path candidate = base / v;
+            if (std::filesystem::is_regular_file(candidate, ec)) return candidate.string();
+        }
+    }
+    return {};
+}
+
 // Resolve a script reference for .import and command-line scripts.
 // Resolution order:
 //   1. the path as given (absolute, or relative to the current working
@@ -104,15 +121,7 @@ static std::string resolve_script_path(const std::string& raw, const zelph::cons
 
     if (!fs::path(raw).is_absolute())
     {
-        for (const auto& base : platform::get_standard_library_paths())
-        {
-            for (const auto& v : variants)
-            {
-                std::error_code ec;
-                const fs::path  candidate = base / v;
-                if (fs::is_regular_file(candidate, ec)) return candidate.string();
-            }
-        }
+        if (std::string found = find_in_standard_library(variants); !found.empty()) return found;
     }
 
     throw std::runtime_error("Script '" + raw + "' not found (searched the given path and the zelph standard library; see '.help .import')");
@@ -271,7 +280,7 @@ namespace zelph::console
     }
 #endif
 
-    std::size_t CommandExecutor::Impl::import_file(const std::string& file, const std::vector<std::string>& args, const ScriptRole role, const std::size_t lines_done) const
+    std::size_t CommandExecutor::Impl::import_file(const std::string& file, const std::vector<std::string>& args, const ScriptRole role, const std::size_t lines_done, const bool announced) const
     {
         // Resolve against the working directory first, then the standard
         // library ('.zph' extension optional). This also covers scripts
@@ -528,7 +537,9 @@ namespace zelph::console
         // like one; but which file a resolved NAME turned into is the one
         // thing the log could not otherwise be asked afterwards.
         if (as_module)
-            _n->diagnostic_stream() << "Importing file " << resolved << "..." << std::endl;
+        {
+            if (announced) _n->diagnostic_stream() << "Importing file " << resolved << "..." << std::endl;
+        }
         else if (resolved != file && lines_done == 0)
             _n->diagnostic_stream() << "Running " << resolved << "..." << std::endl;
 
@@ -628,6 +639,120 @@ namespace zelph::console
         }
 
         return lines_run;
+    }
+
+    bool CommandExecutor::Impl::import_rdf()
+    {
+        // A module that provides the id rdf takes the place of rdf, and the
+        // table counts as prepared once that module is fully imported: while it
+        // is being imported, it may register its rows after the IRI that asks,
+        // and a module that fails releases its claim on the id, so the next IRI
+        // imports rdf.
+        if (const auto claim = _repl_state->imported_module_ids.find("rdf"); claim != _repl_state->imported_module_ids.end())
+            return std::find(_repl_state->modules_importing.begin(), _repl_state->modules_importing.end(), claim->second) == _repl_state->modules_importing.end();
+
+        // The module comes from the standard library alone, where .import
+        // looks after the working directory: a file named rdf.zph in the
+        // working directory would otherwise run without anyone importing it.
+        // A script that replaces the module imports one that provides the id
+        // rdf before its first IRI.
+        const std::string module = find_in_standard_library({"rdf", "rdf.zph"});
+        if (module.empty())
+        {
+            std::string searched;
+            for (const auto& directory : platform::get_standard_library_paths())
+                searched += (searched.empty() ? "" : ", ") + platform::to_utf8(directory.u8string());
+            throw std::runtime_error("The first IRI of a network imports the module rdf from the zelph standard library, and no directory of the library holds it: searched "
+                                     + searched + ". ZELPH_STDLIB names a directory that is searched first.");
+        }
+
+        // What the line has collected and not yet run would otherwise be
+        // taken up by the module's lines: a command that brings the first IRI
+        // can stand inside an open `%` block or an unfinished statement, and
+        // the module's `%` would then close that block and run what it holds.
+        // The switch of auto-run is off meanwhile, so that the module owes no
+        // run in the middle of the line; the line runs at its end, as usual.
+        struct LineAside
+        {
+            ReplState&  state;
+            ScriptMode  script_mode;
+            std::string janet_buffer;
+            bool        accumulating_inline_janet;
+            std::string zelph_buffer;
+            bool        accumulating_zelph;
+            bool        accumulating_keyword;
+            std::string active_keyword;
+            std::string keyword_buffer;
+            bool        keyword_prev_blank;
+            bool        auto_run;
+
+            explicit LineAside(ReplState& s)
+                : state(s)
+                , script_mode(std::exchange(s.script_mode, ScriptMode::Zelph))
+                , janet_buffer(std::exchange(s.janet_buffer, {}))
+                , accumulating_inline_janet(std::exchange(s.accumulating_inline_janet, false))
+                , zelph_buffer(std::exchange(s.zelph_buffer, {}))
+                , accumulating_zelph(std::exchange(s.accumulating_zelph, false))
+                , accumulating_keyword(std::exchange(s.accumulating_keyword, false))
+                , active_keyword(std::exchange(s.active_keyword, {}))
+                , keyword_buffer(std::exchange(s.keyword_buffer, {}))
+                , keyword_prev_blank(std::exchange(s.keyword_prev_blank, false))
+                , auto_run(std::exchange(s.auto_run, false))
+            {
+            }
+            ~LineAside()
+            {
+                state.script_mode               = script_mode;
+                state.janet_buffer              = std::move(janet_buffer);
+                state.accumulating_inline_janet = accumulating_inline_janet;
+                state.zelph_buffer              = std::move(zelph_buffer);
+                state.accumulating_zelph        = accumulating_zelph;
+                state.accumulating_keyword      = accumulating_keyword;
+                state.active_keyword            = std::move(active_keyword);
+                state.keyword_buffer            = std::move(keyword_buffer);
+                state.keyword_prev_blank        = keyword_prev_blank;
+                state.auto_run                  = auto_run;
+            }
+            LineAside(const LineAside&)            = delete;
+            LineAside& operator=(const LineAside&) = delete;
+        } const line{*_repl_state};
+
+        // What the line captured as input before the IRI stays its own: the
+        // import of a module would discard it (suppress_input_capture), and
+        // the deductions derived from the line would no longer be shown.
+        struct CaptureHeld
+        {
+            network::Reasoning* n;
+            bool                capturing;
+            ~CaptureHeld() { n->resume_input_capture(capturing); }
+        } const capture{_n, _n->hold_input_capture()};
+
+        // The quiet pass of a `?` line drops what the output says, and what
+        // the module says belongs to the session: the note on the rows it
+        // leaves out reaches the handler that the pass replaced.
+        struct OutputHeard
+        {
+            network::Reasoning* n;
+            io::OutputHandler   quiet;
+            bool                heard = false;
+            OutputHeard(network::Reasoning* r, const io::OutputHandler& replaced) : n(r)
+            {
+                if (!replaced) return;
+                quiet = n->get_output_handler();
+                n->set_output_handler(replaced);
+                heard = true;
+            }
+            ~OutputHeard()
+            {
+                if (heard) n->set_output_handler(std::move(quiet));
+            }
+            OutputHeard(const OutputHeard&)            = delete;
+            OutputHeard& operator=(const OutputHeard&) = delete;
+        } const output{_n, _repl_state->quieted_output};
+
+        _script_engine->set_line_aside([&]
+                                       { import_file(module, {}, ScriptRole::Module, 0, false); });
+        return true;
     }
 
 #ifndef __EMSCRIPTEN__
