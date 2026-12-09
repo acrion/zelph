@@ -62,6 +62,8 @@ add_executable(zelph_tests
     test_import_guard.cpp
     test_inline_keyword.cpp
     test_integers.cpp
+    test_iri_display.cpp
+    test_iri_nodes.cpp
     test_jacobian.cpp
     test_janet_names.cpp
     test_main.cpp
@@ -70,6 +72,7 @@ add_executable(zelph_tests
     test_math_syntax.cpp
     test_mermaid.cpp
     test_name_merge.cpp
+    test_namespace_table.cpp
     test_nand_arithmetic.cpp
     test_neural.cpp
     test_node_display.cpp

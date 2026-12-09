@@ -149,6 +149,15 @@ public:
             [this]
             { return document_identity(*_repl_state); });
 
+        // A prefix that a statement might employ is declared for the same
+        // document, through `.prefix` and through zelph/prefix alike. An
+        // engine that a .new has just created is handed the prefixes in
+        // force, which the session keeps.
+        _script_engine->set_prefix_declarer(
+            [this](const std::string& prefix, const std::string& iri)
+            { _command_executor->declare_prefix(prefix, iri); });
+        _command_executor->publish_prefixes();
+
         _n->set_deduction_filter(filters_deductions(_repl_state->deduction_mode));
         _n->set_deduction_notice(announces_withheld(*_repl_state));
 

@@ -88,6 +88,20 @@ struct ZelphImpl {
   # patternKinds and the load has read the whole of it without finding a
   # variable among its nodes.
   variableRecord @19 :VariableRecord;
+  # The rows of the namespace table via which nodes of the network were
+  # mapped (Zelph::recorded_namespace_rows), ordered according to the bytes
+  # of their namespaces. A load enters them, ensuring an IRI continues to
+  # name the node it named, regardless of which rows the loading session
+  # registers. Missing in a file from an older engine, which loads as a
+  # network lacking recorded rows.
+  namespaceRows @20 :List(RecordedNamespaceRow);
+}
+
+struct RecordedNamespaceRow {
+  namespace @0 :Text;
+  language @1 :Text;
+  namePrefix @2 :Text;
+  pattern @3 :Text;
 }
 
 struct PatternKinds {

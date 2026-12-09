@@ -134,6 +134,142 @@ TEST_CASE("display: proper lists keep their compact rendering")
         CHECK(any_output_starts_with(collector, "&42 tagged t3")); });
 }
 
+TEST_CASE("display: a list with an angle bracket at either end prints with a blank inside its brackets")
+{
+    // A list prints as "<a b>", placing a first element starting with "<"
+    // or a last one ending with ">" directly adjacent to the list's
+    // bracket: a list composed of two one-element lists printed as
+    // "<<a> <b>>", which constitutes no statement whatsoever, and "<a =>>"
+    // closes the list one character early. Such a list is printed with a
+    // blank positioned inside its brackets, and the line printed reads back
+    // as the identical fact.
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        const std::vector<std::string> lists = {"< <a> <b> >", "< <http://example.org/a> x >", "< x <http://example.org/a> >", "< a => >"};
+        for (std::size_t k = 0; k < lists.size(); ++k)
+        {
+            CAPTURE(lists[k]);
+            const std::string subject = "l" + std::to_string(k);
+            interactive.process(subject + " holds " + lists[k]);
+            collector.clear();
+            interactive.process(subject + " holds X");
+            const std::vector<std::string> printed = collect_answers(collector);
+            CHECK(printed == std::vector<std::string>{subject + " holds " + lists[k]});
+            if (printed.size() != 1) continue;
+
+            interactive.process(printed.front());
+            collector.clear();
+            interactive.process(subject + " holds X");
+            CHECK(collect_answers(collector).size() == 1);
+        } });
+}
+
+namespace
+{
+    // A list that holds a node named "<", ">", "<=", ">=" or "<=>", positioned
+    // as its first and as its last element, each with a subject of its own.
+    struct BracketNamedElement
+    {
+        std::string subject;
+        std::string list;
+        std::string quoted;
+    };
+
+    std::vector<BracketNamedElement> bracket_named_elements()
+    {
+        std::vector<BracketNamedElement> elements;
+        const std::vector<std::string>   names = {"<", ">", "<=", ">=", "<=>"};
+        for (std::size_t k = 0; k < names.size(); ++k)
+        {
+            const std::string quoted = "\"" + names[k] + "\"";
+            elements.push_back({"q" + std::to_string(k) + "first", "< " + quoted + " a >", quoted});
+            elements.push_back({"q" + std::to_string(k) + "last", "< a " + quoted + " >", quoted});
+        }
+        return elements;
+    }
+}
+
+TEST_CASE("display: a list element named like an angle bracket prints in quotes")
+{
+    // In a statement, a node named "<", ">", "<=", ">=" or "<=>" prints
+    // without quotes, as the grammar reads each of them as a single atom in
+    // that context. Within a list, the same characters serve to open and
+    // close list boundaries, so in that setting the name appears enclosed in
+    // quotes.
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        for (const BracketNamedElement& element : bracket_named_elements())
+        {
+            CAPTURE(element.list);
+            interactive.process(element.subject + " holds " + element.list);
+            collector.clear();
+            interactive.process(element.subject + " holds X");
+            const std::vector<std::string> printed = collect_answers(collector);
+            REQUIRE(printed.size() == 1);
+            CAPTURE(printed.front());
+            CHECK(printed.front().find(element.quoted) != std::string::npos);
+        } });
+}
+
+TEST_CASE("display: a list with an element named like an angle bracket reads back as the same list")
+{
+    // The quotes make the element a name within the list, no matter where
+    // it is positioned, so the line printed reads back as the fact it shows
+    // and adds none.
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        for (const BracketNamedElement& element : bracket_named_elements())
+        {
+            CAPTURE(element.list);
+            interactive.process(element.subject + " holds " + element.list);
+            collector.clear();
+            interactive.process(element.subject + " holds X");
+            const std::vector<std::string> printed = collect_answers(collector);
+            REQUIRE(printed.size() == 1);
+            CAPTURE(printed.front());
+
+            CHECK_NOTHROW(interactive.process(printed.front()));
+            collector.clear();
+            interactive.process(element.subject + " holds X");
+            CHECK(collect_answers(collector).size() == 1);
+        } });
+}
+
+// A list is printed with a blank inside its brackets also when its first
+// element holds a ">" before the first blank of the list, as seen in
+// the quoted names ">", ">=" and "<=>", a name like "x>y", and the arrow
+// (notation.md, "Display"). Printed without the blank, the text up to that
+// ">" would read back as a compact list of characters. When the ">" comes
+// only after the first blank, the list keeps its compact brackets.
+TEST_CASE("display: a list whose first element holds a closing angle bracket before any blank prints with a blank inside its brackets")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        const std::vector<std::string> lists = {"< \">\" a >", "< \">=\" a >", "< \"<=>\" a >", "< \"x>y\" a >", "< => a >", "<a \">\">", "<\"x y>z\" a>"};
+        for (std::size_t k = 0; k < lists.size(); ++k)
+        {
+            CAPTURE(lists[k]);
+            const std::string subject = "r" + std::to_string(k);
+            interactive.process(subject + " holds " + lists[k]);
+            collector.clear();
+            interactive.process(subject + " holds X");
+            CHECK(collect_answers(collector) == std::vector<std::string>{subject + " holds " + lists[k]});
+        } });
+}
+
+TEST_CASE("display: a list that has no angle bracket at either end keeps its compact brackets")
+{
+    // The blank inside the brackets serves the lists that need it. A list
+    // that holds an IRI between other elements is printed exactly as it was
+    // previously.
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process("m holds <a <http://example.org/b> c>");
+        collector.clear();
+        interactive.process("m holds X");
+        CHECK(collect_answers(collector) == std::vector<std::string>{"m holds <a <http://example.org/b> c>"}); });
+}
+
 TEST_CASE("display: self-referential fact as subject of further facts")
 {
     // End-to-end companion to the parse_fact pinning test in

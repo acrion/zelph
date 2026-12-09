@@ -543,6 +543,47 @@ namespace zelph::network
             return *_published_lang.load(std::memory_order_acquire);
         }
 
+        // The namespace table via which this network maps IRIs. A table
+        // never changes: a registration or a load installs a new one in its
+        // place, so a reader maps through the table it took, on any thread,
+        // while the engine's thread registers a row. The rows are those the
+        // engine holds by itself, those a module registered, and those a
+        // loaded file recorded; a small number per session, and none per
+        // node.
+        mutable std::shared_mutex             _namespaces_mtx;
+        std::shared_ptr<const NamespaceTable> _namespaces;
+
+        std::shared_ptr<const NamespaceTable> namespaces() const
+        {
+            std::shared_lock lock(_namespaces_mtx);
+            return _namespaces;
+        }
+
+        // The table with which a new network begins, and the one from
+        // which a load starts before it enters the rows recorded by its
+        // file: the row of the engine's own vocabulary and nothing else.
+        void reset_namespaces();
+
+        // Enters the rows a file recorded: each takes the place of a row
+        // in force for the same namespace and counts as recorded.
+        void enter_recorded_namespaces(std::vector<NamespaceRow> rows);
+
+        // The prefixes currently in force, besides the predeclared ones
+        // (Zelph::set_declared_prefixes), listed in the order of their
+        // names. The flag keeps a session that declares none, meaning any
+        // session that writes no RDF, off the lock: whoever prints a name
+        // asks the flag first.
+        mutable std::shared_mutex              _prefixes_mtx;
+        std::shared_ptr<const Zelph::Prefixes> _declared_prefixes;
+        std::atomic<bool>                      _any_declared_prefix{false};
+
+        std::shared_ptr<const Zelph::Prefixes> declared_prefixes() const
+        {
+            if (!_any_declared_prefix.load(std::memory_order_acquire)) return nullptr;
+            std::shared_lock lock(_prefixes_mtx);
+            return _declared_prefixes;
+        }
+
         // The template scope (see Zelph::enter_template_scope), for each
         // thread holding it open on this network: its depth. The writers of a
         // rule's text open it: zelph/dedup-rule, zelph/build-rule, and

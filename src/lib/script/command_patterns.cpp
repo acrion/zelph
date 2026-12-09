@@ -28,6 +28,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "network/reasoning.hpp"
 #include "repl_state.hpp"
 #include "script/script_engine.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 
@@ -35,8 +36,11 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <cstddef>
 #include <cwctype>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace zelph;
@@ -99,9 +103,42 @@ namespace zelph::console
         return true;
     }
 
-    network::Node CommandExecutor::Impl::resolve_node(const std::string& arg, const std::string& lang, const std::size_t index) const
+    // An IRI serving as the argument of a command, in either of the two
+    // forms a statement uses to write one: enclosed in angle brackets, or
+    // as a name whose prefix is in force for the command's line.
+    // Determines if `arg` is such a token written bare; `node` is the node
+    // the graph holds for the IRI, or 0: a command creates no node. Within
+    // quotation marks, the same text is a name, as the token as it was
+    // entered tells, just as with a blank node (blank_argument). Throws
+    // when a text enclosed in angle brackets begins as an IRI but is none,
+    // and when a prefix in force is followed by no local name. `written`,
+    // when provided, receives the IRI.
+    bool CommandExecutor::Impl::iri_argument(const std::string& arg, const std::size_t index, network::Node& node, std::string* const written) const
+    {
+        node = 0;
+        if (index < _sources.size() && _sources[index] != arg) return false;
+
+        std::string iri;
+        if (!arg.empty() && arg.front() == '<' && string::iri_span_length(arg, 0) == arg.size())
+            iri = string::read_iri_reference(std::string_view(arg).substr(1, arg.size() - 2));
+        else if (std::optional<std::string> expanded = _n->expand_prefixed_name(arg))
+            iri = std::move(*expanded);
+        else
+            return false;
+
+        node = _n->find_iri(iri);
+        if (written != nullptr) *written = std::move(iri);
+        return true;
+    }
+
+    // `as_name` is set for an argument that gives a name and no node, such
+    // as the new name of `.name`: in this case, a token bearing a prefix
+    // is the text it is, and never the IRI it would be if treated as a
+    // term.
+    network::Node CommandExecutor::Impl::resolve_node(const std::string& arg, const std::string& lang, const std::size_t index, const bool as_name) const
     {
         if (network::Node blank = 0; blank_argument(arg, index, blank)) return blank;
+        if (network::Node iri = 0; !as_name && iri_argument(arg, index, iri)) return iri;
 
         network::Node nd = _n->get_node(arg, lang);
         if (nd == 0)
@@ -128,6 +165,11 @@ namespace zelph::console
         if (network::Node blank = 0; blank_argument(arg, index, blank))
         {
             if (blank != 0) return blank;
+            throw std::runtime_error("Unknown node '" + arg + "'");
+        }
+        if (network::Node iri = 0; iri_argument(arg, index, iri))
+        {
+            if (iri != 0) return iri;
             throw std::runtime_error("Unknown node '" + arg + "'");
         }
 

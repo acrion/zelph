@@ -1,6 +1,6 @@
 # Three Checks on Wikidata
 
-The mapping must enable three Wikidata checks that zelph cannot execute today, as all three require values: a date of death occurring before the date of birth within the same item; a work citing another work that was published afterwards; and the identification of prime numbers among Wikidata’s number items, including those claims of primality that are absent or incorrect. This page writes out the rules each check needs. The mapping has not yet been implemented; the rules, however, are valid rules of today’s engine, and every transcript outside a box is an actual execution of them on a few statements manually written in place of imported data.
+The mapping must enable three Wikidata checks that zelph cannot execute today, as all three require values: a date of death occurring before the date of birth within the same item; a work citing another work that was published afterwards; and the identification of prime numbers among Wikidata’s number items, including those claims of primality that are absent or incorrect. This page writes out the rules each check needs. The values these checks read have not yet been implemented, nor has the module `wikibase`, nor the expansion with its requests, nor the name reader `zelph:decimal-integer`, nor the other engine names that the rules use under `zelph:` besides the comparisons, such as `zelph:interval`: today, these names are refused, because the engine does not recognize them yet. Aside from those names, the rules are valid rules for the engine as it stands today, and every transcript outside a box constitutes a real execution of them on a few statements manually written in place of imported data, with the plain predicate `has-interval` in place of `zelph:interval`.
 
 Each check yields a list of items, each accompanied by its justification: `.explain` reconstructs, for every reported item, the statements and the comparison upon which it relies. The lists are meant as work-lists for editors, with each entry justified, and not as counts.
 
@@ -23,6 +23,7 @@ Each check yields a list of items, each accompanied by its justification: `.expl
 !!! example "Specified – not yet implemented"
 
     ```
+    .import rdf
     .import decimal-arithmetic
     .import integer-arithmetic
     .import wikibase
@@ -60,14 +61,14 @@ An item is reported when a date of death that is not doubtful certainly comes be
 
 A value lacking an interval, such as an unknown value, fails to meet any `zelph:interval` condition and is bypassed immediately, without additional processing.
 
-The same rule runs today. In the run below, the intervals are written by hand, and `anna`, `ben` and `carl` stand for items: `anna` and `carl` were born in 1990 and passed away on 11 March 1952, `ben` in the reverse order, and `carl`’s date of death is marked as deprecated.
+The same rule runs today, with `has-interval` in place of `zelph:interval`. In the run below, the intervals are written by hand, and `anna`, `ben` and `carl` stand for items: `anna` and `carl` were born in 1990 and passed away on 11 March 1952, `ben` in the reverse order, and `carl`’s date of death is marked as deprecated.
 
 ```
 zelph> .import decimal-arithmetic
 zelph+> .import integer-arithmetic
 zelph> %(zelph/no-selffact-sugar "interval")
-zelph> v1990 zelph:interval (&2447893 interval &2448257)
-zelph> v1952-03-11 zelph:interval (&2434083 interval &2434083)
+zelph> v1990 has-interval (&2447893 interval &2448257)
+zelph> v1952-03-11 has-interval (&2434083 interval &2434083)
 zelph> anna fv:P569 v1990
 zelph> anna fv:P570 v1952-03-11
 zelph> ben fv:P569 v1952-03-11
@@ -75,15 +76,15 @@ zelph> ben fv:P570 v1990
 zelph> carl fv:P569 v1990
 zelph> carl fv:P570 v1952-03-11
 zelph> (carl fv:P570 v1952-03-11) wikibase:rank wikibase:DeprecatedRank
-zelph> (X fv:P569 V, X fv:P570 W, V zelph:interval (F interval L), W zelph:interval (G interval M), M zelph:lt F, ¬((X fv:P569 V) wikibase:rank wikibase:DeprecatedRank), ¬((X fv:P570 W) wikibase:rank wikibase:DeprecatedRank), ¬((X fv:P569 V) pq:P1480 wd:Q5727902), ¬((X fv:P570 W) pq:P1480 wd:Q5727902)) => (X died-before-born W)
+zelph> (X fv:P569 V, X fv:P570 W, V has-interval (F interval L), W has-interval (G interval M), M zelph:lt F, ¬((X fv:P569 V) wikibase:rank wikibase:DeprecatedRank), ¬((X fv:P570 W) wikibase:rank wikibase:DeprecatedRank), ¬((X fv:P569 V) pq:P1480 wd:Q5727902), ¬((X fv:P570 W) pq:P1480 wd:Q5727902)) => (X died-before-born W)
 ...
 zelph> X died-before-born W
 Answer: anna died-before-born v1952-03-11
 zelph> .explain anna died-before-born v1952-03-11
 anna died-before-born v1952-03-11
    ├─ anna fv:P570 v1952-03-11  [axiom]
-   ├─ v1952-03-11 zelph:interval (&2434083 interval &2434083)  [axiom]
-   ├─ v1990 zelph:interval (&2447893 interval &2448257)  [axiom]
+   ├─ v1952-03-11 has-interval (&2434083 interval &2434083)  [axiom]
+   ├─ v1990 has-interval (&2447893 interval &2448257)  [axiom]
    ├─ anna fv:P569 v1990  [axiom]
    ├─ &2434083 zelph:lt &2447893  [compared]
    ├─ ¬((anna fv:P570 v1952-03-11) wikibase:rank wikibase:DeprecatedRank)  [absent]
@@ -117,13 +118,13 @@ Run today on two works that cite one another, published in 1990 and in 2001:
 zelph> .import decimal-arithmetic
 zelph+> .import integer-arithmetic
 zelph> %(zelph/no-selffact-sugar "interval")
-zelph> v1990 zelph:interval (&2447893 interval &2448257)
-zelph> v2001 zelph:interval (&2451911 interval &2452275)
+zelph> v1990 has-interval (&2447893 interval &2448257)
+zelph> v2001 has-interval (&2451911 interval &2452275)
 zelph> paper-a fv:P577 v1990
 zelph> paper-b fv:P577 v2001
 zelph> paper-a P2860 paper-b
 zelph> paper-b P2860 paper-a
-zelph> (X P2860 Y, X fv:P577 V, Y fv:P577 W, V zelph:interval (F interval L), W zelph:interval (G interval M), L zelph:lt G) => (X cites-later-work Y)
+zelph> (X P2860 Y, X fv:P577 V, Y fv:P577 W, V has-interval (F interval L), W has-interval (G interval M), L zelph:lt G) => (X cites-later-work Y)
 ...
 zelph> X cites-later-work Y
 Answer: paper-a cites-later-work paper-b

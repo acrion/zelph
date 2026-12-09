@@ -137,6 +137,94 @@ fn a_blank_node_is_found_or_created_by_its_document_and_label() {
     );
 }
 
+// An IRI is the node that the namespace table maps it onto. A Rust host
+// registers no rows, so it meets the two cases the engine has by itself: an
+// IRI lacking a row, which is the node named by the full IRI in the language
+// `<iri>`, and an IRI from the engine's own vocabulary, which is the node
+// named in `zelph`. Both directions must agree, and the same IRI must yield
+// the same node every time.
+#[test]
+fn an_iri_is_the_node_the_namespace_table_maps_it_onto() {
+    let _guard = engine_lock();
+    let z = silent_engine();
+
+    let alice = z.iri("http://example.org/alice").unwrap();
+    assert_eq!(alice, z.iri("http://example.org/alice").unwrap());
+    assert_eq!(alice, z.resolve_in("http://example.org/alice", "<iri>").unwrap());
+    assert_eq!(z.kind(alice).unwrap(), Kind::Named);
+    assert_eq!(
+        z.iri_of(alice).unwrap().as_deref(),
+        Some("http://example.org/alice")
+    );
+
+    // The comparison `zelph:lt` belongs to the engine's vocabulary,
+    // named in the language `zelph`; its IRI names the same node.
+    let lt = z.iri("https://zelph.org/ns#lt").unwrap();
+    assert_eq!(lt, z.resolve_in("zelph:lt", "zelph").unwrap());
+    assert_eq!(
+        z.iri_of(lt).unwrap().as_deref(),
+        Some("https://zelph.org/ns#lt")
+    );
+
+    // A node that remains unnamed by any IRI possesses none, and a text
+    // that is not an absolute IRI is refused, just as a name within `<iri>`
+    // that is none is refused.
+    let bob = z.resolve("bob").unwrap();
+    assert_eq!(z.iri_of(bob).unwrap(), None);
+    assert_eq!(
+        z.iri("alice").expect_err("no scheme").kind(),
+        ErrorKind::Runtime
+    );
+    assert_eq!(
+        z.iri("http://example.org/a b").expect_err("a blank").kind(),
+        ErrorKind::Runtime
+    );
+    assert_eq!(
+        z.resolve_in("alice", "<iri>").expect_err("no IRI").kind(),
+        ErrorKind::Runtime
+    );
+    assert_eq!(
+        z.iri("http://example.org/a\0b").expect_err("NUL").kind(),
+        ErrorKind::InvalidArgument
+    );
+}
+
+// The prefix `zelph:` of the language `zelph` belongs to the engine: a
+// program does not introduce any name of its own beneath it, neither
+// through a name nor via an IRI from the engine's namespace, and it gains
+// knowledge of the prefix's ownership from the message. A name that the
+// engine recognizes is created, and the identical spelling functions as a
+// regular name in a different language.
+#[test]
+fn no_name_of_its_own_under_the_prefix_of_the_engine() {
+    let _guard = engine_lock();
+    let z = silent_engine();
+
+    let by_name = z.resolve_in("zelph:foo", "zelph").expect_err("a reserved name");
+    assert_eq!(by_name.kind(), ErrorKind::Runtime);
+    assert!(
+        by_name
+            .to_string()
+            .contains("in the language \"zelph\" the prefix \"zelph:\" belongs to the engine"),
+        "{by_name}"
+    );
+
+    for iri in ["https://zelph.org/ns#foo", "https://zelph.org/ns#a_b"] {
+        let by_iri = z.iri(iri).expect_err("an IRI of the engine's namespace");
+        assert_eq!(by_iri.kind(), ErrorKind::Runtime);
+        assert!(
+            by_iri
+                .to_string()
+                .contains("and its prefix \"zelph:\" belong to the engine"),
+            "{by_iri}"
+        );
+    }
+
+    let ge = z.resolve_in("zelph:ge", "zelph").unwrap();
+    assert_eq!(ge, z.iri("https://zelph.org/ns#ge").unwrap());
+    assert_ne!(ge, z.resolve_in("zelph:foo", "en").unwrap());
+}
+
 // A program that walks a graph tells a blank node from a named node, a
 // statement, and a variable by asking for the kind, which the id says
 // by itself: the last three ids listed below correspond to no node that

@@ -373,6 +373,12 @@ void Zelph::Impl::clear_loaded_state()
     // entirety.
     _loaded_view = true;
 
+    // The rows that the session registered go with the graph they mapped
+    // into, just as the registry of imported modules does: the file brings
+    // the rows through which its own nodes were mapped (loadSmallData),
+    // and a module imported after the load registers its rows once more.
+    reset_namespaces();
+
     std::unique_lock<std::shared_mutex> lock_left(_smtx_left);
     std::unique_lock<std::shared_mutex> lock_right(_smtx_right);
     std::unique_lock<std::shared_mutex> lock_weights(_mtx_weights);
@@ -440,6 +446,17 @@ void Zelph::Impl::loadSmallData(const ZelphImpl::Reader& impl)
         for (const Node predicate : impl.getWiderStatementPredicates())
             marked.insert(predicate);
         reset_wider_predicates(false, marked);
+    }
+
+    // The rows of the namespace table via which the nodes of the file were
+    // mapped are reinstated in the table, ensuring an IRI names the node it
+    // named in the session that saved the file.
+    if (impl.hasNamespaceRows())
+    {
+        std::vector<NamespaceRow> rows;
+        for (const auto row : impl.getNamespaceRows())
+            rows.push_back({row.getNamespace().cStr(), row.getLanguage().cStr(), row.getNamePrefix().cStr(), row.getPattern().cStr()});
+        enter_recorded_namespaces(std::move(rows));
     }
 
     if (impl.hasPatternKinds())
@@ -1451,6 +1468,30 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
             auto record = impl.initWiderStatementPredicates(static_cast<::capnp::uint>(marked.size()));
             for (size_t i = 0; i < marked.size(); ++i)
                 record.set(static_cast<::capnp::uint>(i), marked[i]);
+        }
+    }
+
+    // The rows of the namespace table via which a node of the network was
+    // mapped. A filtered save writes them all: which of the nodes it
+    // keeps were mapped through which row is not recorded, and a row too
+    // many names no node differently.
+    {
+        std::vector<const NamespaceRow*> recorded;
+        const auto                       table = namespaces();
+        for (const NamespaceTable::Entry& entry : table->rows())
+            if (entry.state->recorded.load(std::memory_order_relaxed)) recorded.push_back(&entry.row);
+
+        if (!recorded.empty())
+        {
+            auto rows = impl.initNamespaceRows(static_cast<::capnp::uint>(recorded.size()));
+            for (size_t i = 0; i < recorded.size(); ++i)
+            {
+                auto row = rows[static_cast<::capnp::uint>(i)];
+                row.setNamespace(recorded[i]->iri_namespace);
+                row.setLanguage(recorded[i]->language);
+                row.setNamePrefix(recorded[i]->name_prefix);
+                row.setPattern(recorded[i]->pattern);
+            }
         }
     }
 

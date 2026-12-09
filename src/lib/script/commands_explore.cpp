@@ -573,6 +573,12 @@ namespace zelph::console
                 if (blank == 0) throw std::runtime_error("Unknown node '" + arg + "'");
                 nodes.push_back(blank);
             }
+            else if (network::Node iri = 0; iri_argument(arg, 1, iri))
+            {
+                // Nor is an IRI a name.
+                if (iri == 0) throw std::runtime_error("Unknown node '" + arg + "'");
+                nodes.push_back(iri);
+            }
             else
             {
                 try

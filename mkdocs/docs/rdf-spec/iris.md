@@ -1,6 +1,6 @@
 # IRIs and the Namespace Table
 
-RDF identifies a resource via an IRI. zelph identifies a node through a name within a naming language. This page specifies how the two meet: each IRI is a named node, within a naming language of its own unless a table maps its namespace onto names already used by zelph networks. Of this page, the positions a blank node takes in a statement are implemented for the statements written by a script, a rule, and a program; everything else is specified but not yet implemented. A sentence about the present engine says "today".
+RDF identifies a resource via an IRI. zelph identifies a node through a name within a naming language. This page specifies how the two meet: each IRI is a named node, within a naming language of its own unless a table maps its namespace onto names already used by zelph networks. Of this page, the engine implements IRI nodes and the IRI language with the guards on its names, the namespace table with its three steps and the patterns of its rows, the rows of the module `rdf`, the module `rdf-types`, the reservation of the prefix `zelph:` for the engine, the record of the rows in a network and its `.bin`, the canonical IRI that `zelph/iri-of` answers, and the forms of an IRI in a script, on display, and in the functions for Janet, C, and Rust; the positions that an IRI node and a blank node take in a statement are implemented for statements written by a script, a rule, and a program. What depends on a reader of an RDF syntax, on a writer, or on the SPARQL front end is specified but not yet implemented, as is `zelph:lexical`. A sentence about the present engine says "today".
 
 ## An IRI Is a Named Node
 
@@ -15,7 +15,7 @@ IRIs are compared character by character, just as RDF 1.1 does: no case folding,
 
 An IRI node carries no special id class. It needs none: every existing graph reader processes it as the named atom it is, and its identity is its name. Two networks constructed in isolation assign different ids to the same IRI, just as they assign distinct ids to every named node; a `.bin` stores the names, and a network reloaded later resolves the same IRI to the same node.
 
-Naming paths guard the IRI language: `.name`, `zelph/name`, and every other path refuse a name in `<iri>` that is not an absolute IRI. An IRI node may carry additional names, such as a label in `en`; these are names assigned to the same node.
+Naming paths guard the IRI language: `.name`, `zelph/name`, and every other path refuse a name in `<iri>` that is not an absolute IRI. They also refuse a name in `<iri>` for a node that is not a named node – a blank node, a statement, a set constant, a variable, or the text of a rule – just as they do for a core node, since an IRI names a named node. An IRI node may carry additional names, such as a label in `en`; these are names assigned to the same node.
 
 ## The Namespace Table
 
@@ -34,39 +34,62 @@ An IRI is mapped through three steps:
 2. **The local name must be compatible.** The rest of the IRI behind the namespace is the local name. If it matches the row’s pattern, the node is the one named by the combination of name prefix and local name within the row’s language.
 3. **Otherwise, the IRI language applies.** In the absence of a matching row, or when the local name is rejected by the row, the node is the one named by the full IRI in `<iri>`. The same holds whenever the resulting name would be empty or correspond to the spelling of a core node (`in`, `cons`, `nil`, `~`, and others): an IRI never lands on a core node.
 
-Step 2 is responsible for maintaining separation among IRIs. `http://www.wikidata.org/entity/p:P2738` fails to conform to the entity id pattern, thus it does not become the name `p:P2738`, which instead belongs to `http://www.wikidata.org/prop/P2738`.
+Step 2 is responsible for maintaining separation among IRIs. `http://www.wikidata.org/entity/p:P2738` fails to conform to the entity id pattern, thus it does not become the name `p:P2738`, which instead belongs to `http://www.wikidata.org/prop/P2738`. With the rows of the module `rdf`, the three steps give:
 
-Today the table is present solely within `stdlib/sparql.zph`, as two lists that the SPARQL front end examines, with the first matching entry taking precedence: `http://www.wikidata.org/entity/statement/X` becomes the name `statement/X`. An IRI not found within the lists becomes a name in the current session language, spelled identically to the IRI. The specified table replaces both lists. It lives in the standard-library module `rdf`, which `sparql`, `turtle`, and the command `.import-rdf` import, and it registers its rows with the engine, ensuring that the C++ readers, the script parser, and the SPARQL front end all map every IRI through the same set of rows.
+```
+zelph> .import rdf
+zelph> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+Q42 P31 Q5
+zelph> <http://example.org/alice> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+<http://example.org/alice> P31 Q5
+zelph> .lang wikidata
+wikidata> X P31 Q5
+Answer: Q42 P31 Q5
+Answer: <http://example.org/alice> P31 Q5
+```
+
+Today the SPARQL front end does not rely on the table: `stdlib/sparql.zph` keeps two lists of its own, which it examines with the first matching entry taking precedence: `http://www.wikidata.org/entity/statement/X` becomes the name `statement/X`. An IRI not found within the lists becomes a name in the current session language, spelled identically to the IRI. The specified table replaces both lists. It lives in the standard-library module `rdf`, which `sparql`, `turtle`, and the command `.import-rdf` import, and it registers its rows with the engine, ensuring that the C++ readers, the script parser, and the SPARQL front end all map every IRI through the same set of rows. The module `rdf` and its rows are implemented, as is the mapping of every IRI that a script or a function for Janet, C, or Rust passes; `sparql` does not yet import `rdf`.
+
+### The Pattern of a Row
+
+A pattern is a small regular expression over ASCII, and a local name is accepted solely if the pattern matches it entirely, from its first character to its last. A pattern knows:
+
+- a single character, representing itself;
+- a class enclosed in square brackets, representing one of its constituent characters: `[A-Za-z0-9_-]` holds the letters, the digits, `_` and `-`; a range such as `a-z` runs from one character to the other, and a `-` positioned as the first or the last character within the class represents itself;
+- the repetitions `*` (occurring any number of times, including zero), `+` (occurring at least once) and `?` (occurring at most once), each behind a single character, a class, or a group;
+- a group enclosed in parentheses, and alternatives separated by `|`: `L[1-9][0-9]*(-[FS][1-9][0-9]*)?` accepts `L7` and `L7-F2`.
+
+The empty pattern, much like an empty alternative, matches the empty text. All other cases are refused upon registration of the row. An error in the notation names the pattern and the position of the character responsible: `.` and `$` outside a class, where other notations designate them as operators (within a class they represent themselves); a character that cannot occur in an IRI, such as a blank, `\`, `^` or `{`, and `|` within a class; a repetition with nothing preceding it or directly behind another one; a parenthesis or a bracket that is not closed or that closes nothing; an empty class; a range that ends before it begins; and a `-` within a class that is neither its first nor last character nor part of a range. Only the two endpoints of a range are held to the restriction on characters: `[A-z]` is accepted, even though it spans `\`, `^`, and the backtick, which no IRI holds. A pattern beyond one of two limits is refused as well, with an error that names the pattern and the limit: a pattern exceeding 4096 characters, named by its beginning in the error, and a pattern whose automaton would need more than 1024 states. A local name that holds a character outside ASCII matches no pattern. The notation is implemented as described here.
 
 ### The Rows
 
-The `rdf` module registers these rows. Wikidata’s rows use the prefixes from Wikidata’s native Turtle output as name prefixes, ensuring the names are what a reader of Wikidata’s documentation would anticipate, and match the ones the qualifier layer already writes.
+The `rdf` module registers these rows. Wikidata’s rows use the prefixes from Wikidata’s native Turtle output as name prefixes, ensuring the names are what a reader of Wikidata’s documentation would anticipate, and match the ones the qualifier layer already writes. The patterns are written in the notation previously shown.
 
 | Namespace | Language | Name prefix | Pattern |
 |---|---|---|---|
-| `http://www.wikidata.org/entity/` | `wikidata` | (empty) | an entity identifier: `Q…`, `P…`, `L…`, `L…-F…`, `L…-S…`, `E…` |
-| `http://www.wikidata.org/prop/direct/` | `wikidata` | (empty) | a property identifier |
-| `http://www.wikidata.org/prop/direct-normalized/` | `wikidata` | `wdtn:` | a property identifier |
-| `http://www.wikidata.org/prop/` | `wikidata` | `p:` | a property identifier |
-| `http://www.wikidata.org/prop/statement/` | `wikidata` | `ps:` | a property identifier |
-| `http://www.wikidata.org/prop/statement/value/` | `wikidata` | `psv:` | a property identifier |
-| `http://www.wikidata.org/prop/statement/value-normalized/` | `wikidata` | `psn:` | a property identifier |
-| `http://www.wikidata.org/prop/qualifier/` | `wikidata` | `pq:` | a property identifier |
-| `http://www.wikidata.org/prop/qualifier/value/` | `wikidata` | `pqv:` | a property identifier |
-| `http://www.wikidata.org/prop/qualifier/value-normalized/` | `wikidata` | `pqn:` | a property identifier |
-| `http://www.wikidata.org/prop/reference/` | `wikidata` | `pr:` | a property identifier |
-| `http://www.wikidata.org/prop/reference/value/` | `wikidata` | `prv:` | a property identifier |
-| `http://www.wikidata.org/prop/reference/value-normalized/` | `wikidata` | `prn:` | a property identifier |
-| `http://www.wikidata.org/prop/novalue/` | `wikidata` | `wdno:` | a property identifier |
-| `http://www.wikidata.org/entity/statement/` | `wikidata` | `wds:` | letters, digits, `_` and `-` |
-| `http://www.wikidata.org/reference/` | `wikidata` | `wdref:` | lowercase hexadecimal digits |
-| `http://www.wikidata.org/value/` | `wikidata` | `wdv:` | lowercase hexadecimal digits |
-| `http://wikiba.se/ontology#` | `wikidata` | `wikibase:` | letters and digits |
-| `https://www.wikidata.org/wiki/Special:EntityData/` | `wikidata` | `data:` | an entity identifier |
-| `https://zelph.org/ns/wikidata/full-value/` | `wikidata` | `fv:` | a property identifier |
-| `https://zelph.org/ns#` | `zelph` | `zelph:` | letters, digits and `-` |
+| `http://www.wikidata.org/entity/` | `wikidata` | (empty) | entity id: `[QPE][1-9][0-9]*|L[1-9][0-9]*(-[FS][1-9][0-9]*)?` |
+| `http://www.wikidata.org/prop/direct/` | `wikidata` | (empty) | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/direct-normalized/` | `wikidata` | `wdtn:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/` | `wikidata` | `p:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/statement/` | `wikidata` | `ps:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/statement/value/` | `wikidata` | `psv:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/statement/value-normalized/` | `wikidata` | `psn:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/qualifier/` | `wikidata` | `pq:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/qualifier/value/` | `wikidata` | `pqv:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/qualifier/value-normalized/` | `wikidata` | `pqn:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/reference/` | `wikidata` | `pr:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/reference/value/` | `wikidata` | `prv:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/reference/value-normalized/` | `wikidata` | `prn:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/prop/novalue/` | `wikidata` | `wdno:` | property id: `P[1-9][0-9]*` |
+| `http://www.wikidata.org/entity/statement/` | `wikidata` | `wds:` | `[A-Za-z0-9_-]+` |
+| `http://www.wikidata.org/reference/` | `wikidata` | `wdref:` | `[0-9a-f]+` |
+| `http://www.wikidata.org/value/` | `wikidata` | `wdv:` | `[0-9a-f]+` |
+| `http://wikiba.se/ontology#` | `wikidata` | `wikibase:` | `[A-Za-z0-9]+` |
+| `https://www.wikidata.org/wiki/Special:EntityData/` | `wikidata` | `data:` | entity id: `[QPE][1-9][0-9]*|L[1-9][0-9]*(-[FS][1-9][0-9]*)?` |
+| `https://zelph.org/ns/wikidata/full-value/` | `wikidata` | `fv:` | property id: `P[1-9][0-9]*` |
+| `https://zelph.org/ns#` | `zelph` | `zelph:` | `[A-Za-z0-9-]+` |
 
-An entity id is one of the letters followed by a number that lacks a leading zero, and for a form or a sense of a lexeme additionally `-F` or `-S` followed by such a number; a property id is `P` followed by such a number. The last two rows are zelph’s own. The row labelled `fv:` names the predicates of direct full-value facts ([Wikidata](wikidata-mapping.md)); the row labelled `zelph:` gives the engine’s vocabulary an IRI, enabling a comparison such as `zelph:lt`, which exists today under exactly that name, and the specified `zelph:lang` or `zelph:value` to be written as IRIs and through the predeclared prefix `zelph:` in any session language. The whole prefix is reserved for the engine: a script does not introduce any name of its own under `zelph:`, ensuring that a name later added by a new version – such as the condition via which rules over rules will read the conditions of a rule – cannot be assigned to a node created by a script.
+An entity id is one of the letters followed by a number that lacks a leading zero, and for a form or a sense of a lexeme additionally `-F` or `-S` followed by such a number; a property id is `P` followed by such a number. The last two rows are zelph’s own. The row labelled `fv:` names the predicates of direct full-value facts ([Wikidata](wikidata-mapping.md)); the row labelled `zelph:` gives the engine’s vocabulary an IRI, enabling a comparison such as `zelph:lt`, which exists today under exactly that name, and the specified `zelph:lang` or `zelph:value` to be written as IRIs and through the predeclared prefix `zelph:` in any session language. The whole prefix is reserved for the engine: a script does not introduce any name of its own under `zelph:`, ensuring that a name later added by a new version – such as the condition via which rules over rules will read the conditions of a rule – cannot be assigned to a node created by a script. Today the engine recognizes six names under the prefix, the comparisons `zelph:lt`, `zelph:le`, `zelph:gt`, `zelph:ge`, `zelph:eq`, and `zelph:ne`, and every path refuses any other name under it in the language `zelph`: a prefixed token in every session language, a quoted name under `.lang zelph`, `.name`, and the functions for Janet, C, and Rust. An IRI from the namespace `https://zelph.org/ns#` that does not correspond to any of the six names is likewise refused, also when the pattern of the row does not accept its local name. `zelph:lang` and `zelph:value` are therefore refused until the engine recognizes them. A node that a loaded network already names with such a name is still found, by the name, by the prefixed token, and by the IRI. The row for the namespace is built into the engine: the module `rdf` registers it again, which has no effect; it is never recorded and never written into a `.bin`, a load passes over a row for its namespace that a file holds, and no row is registered for a namespace within it.
 
 Every vocabulary lacking a row keeps its full IRIs: `rdf:`, `rdfs:`, `xsd:`, `owl:`, `skos:`, `schema:`, `prov:`, `geo:` and any additional ones a source uses are nodes within the IRI language.
 
@@ -93,19 +116,37 @@ No pair of rows other than the one in question shares names. For each remaining 
 
 ### What a Network Records
 
-The rows via which at least one node of a network was mapped are preserved within the network and saved in its `.bin` ([Storage](storage.md#records-in-the-header)). A loaded network therefore carries its rows along, and a session whose module `rdf` registers an additional row for a recorded namespace receives notification only once; the recorded row remains active for that network, since the same IRI must continue to denote the same node.
+The rows via which at least one node of a network was mapped are preserved within the network and saved in its `.bin` ([Storage](storage.md#records-in-the-header)), excluding the engine’s own row, which every engine holds built in. A loaded network therefore carries its rows along, and a session whose module `rdf` registers an additional row for a recorded namespace receives notification only once; the recorded row remains active for that network, since the same IRI must continue to denote the same node.
+
+For the same reason, a row is refused at registration, before its entry into the table, if the network holds a node whose IRI the table with that row would map to a name distinct from the one the node already carries: either a node named in `<iri>` within the namespace of the row, or a node named in the language of a recorded row with a shorter namespace, whose IRI falls under the namespace of the row. This applies equally when the row would replace an unused row within its namespace. The error names the first such node, ordered by the byte order of the IRIs, and indicates the total count. A row is therefore registered before the first IRI of its namespace is introduced into the network, and a script that relies on the rows of `rdf` imports the module at its beginning:
+
+```
+zelph> <http://www.wikidata.org/entity/Q42> <http://www.wikidata.org/prop/direct/P31> <http://www.wikidata.org/entity/Q5>
+zelph> .import rdf
+...
+Error in line ".import rdf": Error in line "%": The row for the namespace
+"http://www.wikidata.org/entity/" (language 'wikidata', …) is not registered:
+this network holds 2 nodes whose IRIs the row would map onto another name. The
+first of them is <http://www.wikidata.org/entity/Q42>, which carries the name of
+the IRI itself in the language "<iri>" and would get the name "Q42" in the
+language "wikidata". A row has to be registered before the first IRI of its
+namespace reaches the network: a script that uses the rows of a module imports
+it first, as in ".import rdf" at its beginning.
+```
 
 ## `rdf:type`
 
 `rdf:type` is an IRI node just like any other: the node corresponding to `http://www.w3.org/1999/02/22-rdf-syntax-ns#type`. A reader writes `X rdf:type C` as a standard fact using that predicate, including Turtle’s `a`, and all mechanisms that depend on a node’s class depend on these facts: the [class expanders](expansion.md#expanders), the rule that tells a sitelink’s title from a label ([Names](names.md#which-predicates-make-a-name)), and the `wdno:` classes of Wikidata.
 
-It is deliberately not zelph’s own `~`. The core relation `~` carries the engine’s declarations: every predicate gets the fact `P ~ ->` with its first statement, so a query `X ~ Y` over imported data would answer those declarations in addition to the classes of the data, and an unnamed subject of a `~` statement appears as its class. A session aiming for RDF classes to take part in rules written over `~` imports the module `rdf-types`, which holds the single bridging rule:
+It is deliberately not zelph’s own `~`. The core relation `~` carries the engine’s declarations: every predicate gets the fact `P ~ ->` with its first statement, so a query `X ~ Y` over imported data would answer those declarations in addition to the classes of the data, and an unnamed subject of a `~` statement appears as its class. A session aiming for RDF classes to take part in rules written over `~` imports the module `rdf-types`, which holds the single bridging rule `(X rdf:type C) => (X ~ C)`:
 
-!!! example "Specified – not yet implemented"
-
-    ```
-    (X rdf:type C) => (X ~ C)
-    ```
+```
+zelph> .import rdf-types
+zelph> alice rdf:type Person
+(alice ~ Person) ⇐ (alice rdf:type Person)
+zelph> X ~ Person
+Answer: alice ~ Person
+```
 
 Without that import, the two relations remain separate.
 

@@ -264,8 +264,11 @@ namespace zelph::console
         // standing alone does. The pattern reading interprets it as that
         // node, which is not a fact, so it is passed down to the branch
         // below that says what a node is not.
+        //
+        // A lone IRI is a node in the same way.
         network::Node lone_blank = 0;
-        if (target == 0 && !(parts.size() == 1 && blank_argument(parts[0], 1, lone_blank))) target = resolve_explain_pattern(parts);
+        network::Node lone_iri   = 0;
+        if (target == 0 && !(parts.size() == 1 && (blank_argument(parts[0], 1, lone_blank) || iri_argument(parts[0], 1, lone_iri)))) target = resolve_explain_pattern(parts);
 
         if (target == 0)
         {

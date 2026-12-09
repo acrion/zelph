@@ -235,6 +235,140 @@ TEST_CASE("capi: zelph_blank and zelph_blank_at find or create a blank node")
     }
 }
 
+// A host program that reads RDF assigns to each IRI the node that zelph's
+// readers and a script assign to it. That is the node of the name that a row
+// in the namespace table forms, as the engine's own row forms `zelph:lt` in
+// `zelph`, and otherwise the node named by the complete IRI within the language
+// "<iri>", which zelph_resolve accesses via that name.
+TEST_CASE("capi: zelph_iri finds or creates the node of an IRI")
+{
+    Engine engine;
+
+    zelph_node node = 0;
+    REQUIRE(zelph_iri(engine, "http://example.org/a", &node) == ZELPH_OK);
+    CHECK(node != 0);
+    zelph_node again = 0;
+    REQUIRE(zelph_iri(engine, "http://example.org/a", &again) == ZELPH_OK);
+    CHECK(again == node);
+
+    SUBCASE("it is the node of the name in <iri>")
+    {
+        zelph_node named = 0;
+        REQUIRE(zelph_resolve(engine, "http://example.org/a", "<iri>", &named) == ZELPH_OK);
+        CHECK(named == node);
+
+        zelph_node resolved = 0;
+        REQUIRE(zelph_resolve(engine, "http://example.org/b", "<iri>", &resolved) == ZELPH_OK);
+        zelph_node mapped = 0;
+        REQUIRE(zelph_iri(engine, "http://example.org/b", &mapped) == ZELPH_OK);
+        CHECK(mapped == resolved);
+    }
+
+    SUBCASE("through the engine's row it is the node of the name in zelph")
+    {
+        zelph_node mapped = 0;
+        REQUIRE(zelph_iri(engine, "https://zelph.org/ns#lt", &mapped) == ZELPH_OK);
+        zelph_node named = 0;
+        REQUIRE(zelph_resolve(engine, "zelph:lt", "zelph", &named) == ZELPH_OK);
+        CHECK(mapped == named);
+    }
+
+    SUBCASE("a text that is no IRI is refused")
+    {
+        zelph_node none = 0;
+        CHECK(zelph_iri(engine, "foo", &none) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("\"foo\" is not an absolute IRI") != std::string::npos);
+        CHECK(none == 0);
+    }
+
+    SUBCASE("a null argument is the caller's error")
+    {
+        zelph_node none = 0;
+        CHECK(zelph_iri(nullptr, "http://example.org/a", &none) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_iri(engine, nullptr, &none) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_iri(engine, "http://example.org/a", nullptr) == ZELPH_INVALID_ARGUMENT);
+        CHECK(none == 0);
+    }
+}
+
+// The prefix "zelph:" of the language zelph belongs to the engine, also
+// for a program that operates it via this interface. zelph_resolve creates
+// no name under the prefix that the engine does not recognize, and
+// zelph_iri creates no node for an IRI from the engine's namespace that
+// stands for no such name, regardless of whether the engine's row takes
+// its local name. Each refusal constitutes a runtime error whose message
+// indicates to whom the prefix belongs, and the output argument remains
+// unchanged. A name that the engine knows is created, and the same
+// spelling represents an ordinary name in a different language.
+TEST_CASE("capi: zelph_resolve and zelph_iri create no name of their own under the engine's prefix")
+{
+    Engine engine;
+
+    zelph_node none = 0;
+    CHECK(zelph_resolve(engine, "zelph:foo", "zelph", &none) == ZELPH_RUNTIME_ERROR);
+    CHECK(std::string(zelph_last_error()).find("\"zelph:foo\" names nothing of the engine's vocabulary: in the language \"zelph\" the prefix \"zelph:\" belongs to the engine")
+          != std::string::npos);
+    CHECK(none == 0);
+
+    for (const char* const iri : {"https://zelph.org/ns#foo", "https://zelph.org/ns#a_b"})
+    {
+        CAPTURE(iri);
+        CHECK(zelph_iri(engine, iri, &none) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find(std::string("<") + iri + "> names nothing of the engine's vocabulary: the namespace <https://zelph.org/ns#> and its prefix "
+                                                                            "\"zelph:\" belong to the engine")
+              != std::string::npos);
+        CHECK(none == 0);
+    }
+
+    zelph_node known = 0;
+    CHECK(zelph_resolve(engine, "zelph:ge", "zelph", &known) == ZELPH_OK);
+    zelph_node by_iri = 0;
+    CHECK(zelph_iri(engine, "https://zelph.org/ns#ge", &by_iri) == ZELPH_OK);
+    CHECK(known != 0);
+    CHECK(by_iri == known);
+
+    zelph_node english = 0;
+    CHECK(zelph_resolve(engine, "zelph:foo", "en", &english) == ZELPH_OK);
+    CHECK(english != 0);
+    CHECK(english != known);
+}
+
+// zelph_iri_of operates in the opposite direction, retrieving the IRI that
+// zelph_iri maps onto the node again. A node lacking an IRI is treated as an
+// answer, not a failure, just as a node without a name is to zelph_name.
+TEST_CASE("capi: zelph_iri_of gives the IRI of a node, and null for a node without one")
+{
+    Engine engine;
+
+    const auto iri_of = [&](const zelph_node node)
+    {
+        char* text = nullptr;
+        REQUIRE(zelph_iri_of(engine, node, &text) == ZELPH_OK);
+        std::string result = text ? text : "<null>";
+        zelph_string_free(text);
+        return result;
+    };
+
+    zelph_node node = 0;
+    REQUIRE(zelph_iri(engine, "http://example.org/a", &node) == ZELPH_OK);
+    CHECK(iri_of(node) == "http://example.org/a");
+
+    zelph_node lt = 0;
+    REQUIRE(zelph_iri(engine, "https://zelph.org/ns#lt", &lt) == ZELPH_OK);
+    CHECK(iri_of(lt) == "https://zelph.org/ns#lt");
+
+    CHECK(iri_of(engine.node("bob")) == "<null>");
+
+    SUBCASE("0 is no node, and a null argument is the caller's error")
+    {
+        char* text = nullptr;
+        CHECK(zelph_iri_of(engine, 0, &text) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_iri_of(nullptr, node, &text) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_iri_of(engine, node, nullptr) == ZELPH_INVALID_ARGUMENT);
+        CHECK(text == nullptr);
+    }
+}
+
 // A caller traversing a graph must distinguish the nodes it encounters
 // without relying on a name: a blank node, a named node, a statement, and
 // a variable are four kinds that an id says by itself.
@@ -2221,6 +2355,57 @@ TEST_CASE("capi: on another thread a blank node is found only when the graph hol
                                       { return zelph_node_kind(engine, known, &kind); });
     CHECK(read.status == ZELPH_OK);
     CHECK(kind == ZELPH_KIND_BLANK);
+}
+
+// Creating the node associated with an IRI performs a write to the graph,
+// just as creating the node for a name does. On a different thread,
+// zelph_iri therefore only looks the node up, and the IRI of a node, which
+// is read, is provided in response as well.
+TEST_CASE("capi: on another thread the node of an IRI is found only when the graph holds it")
+{
+    Engine     engine;
+    zelph_node known = 0;
+    REQUIRE(zelph_iri(engine, "http://example.org/known", &known) == ZELPH_OK);
+
+    REQUIRE(zelph_cluster(engine, "probe") == ZELPH_OK);
+
+    zelph_node      found  = 0;
+    const OffThread lookup = off_thread([&]
+                                        { return zelph_iri(engine, "http://example.org/known", &found); });
+    CHECK(lookup.status == ZELPH_OK);
+    CHECK(found == known);
+
+    zelph_node      created = 0;
+    const OffThread refused = off_thread([&]
+                                         { return zelph_iri(engine, "http://example.org/unheard-of", &created); });
+    CHECK(refused.status == ZELPH_RUNTIME_ERROR);
+    CHECK(refused.message == "zelph_iri: <http://example.org/unheard-of> has no node, and creating one is main thread only.");
+    CHECK(created == 0);
+    CHECK(cluster_size(engine, "probe") == 0);
+
+    // A text that fails to qualify as an IRI constitutes an error on every
+    // thread, with the status and message being those supplied by the
+    // engine's thread, just as they are when a name is refused by
+    // zelph_resolve.
+    CHECK(zelph_iri(engine, "foo", &created) == ZELPH_RUNTIME_ERROR);
+    const std::string on_engine_thread = zelph_last_error();
+    const OffThread   malformed        = off_thread([&]
+                                                    { return zelph_iri(engine, "foo", &created); });
+    CHECK(malformed.status == ZELPH_RUNTIME_ERROR);
+    CHECK(malformed.message.find("\"foo\" is not an absolute IRI") != std::string::npos);
+    CHECK(malformed.message == on_engine_thread);
+    CHECK(created == 0);
+
+    std::string     iri;
+    const OffThread read = off_thread([&]
+                                      {
+        char* text = nullptr;
+        const int32_t status = zelph_iri_of(engine, known, &text);
+        iri = text ? text : "";
+        zelph_string_free(text);
+        return status; });
+    CHECK(read.status == ZELPH_OK);
+    CHECK(iri == "http://example.org/known");
 }
 
 TEST_CASE("capi: on another thread the empty name gets the error the engine's thread gives")

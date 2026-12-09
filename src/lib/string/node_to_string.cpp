@@ -29,7 +29,9 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "network/fact_structure.hpp"
 #include "network/rule_identity.hpp"
 #include "network/zelph.hpp"
+#include "string/iri.hpp"
 #include "string/string_utils.hpp"
+#include "string/turtle_chars.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -78,58 +80,9 @@ bool zelph::string::is_blank_token(const std::string_view token)
     return token.size() >= 2 && token[0] == '_' && token[1] == ':';
 }
 
-namespace
-{
-    // The code point starting at `at`, which is shifted past it, or 0xFFFFFFFF
-    // if the bytes do not constitute the UTF-8 form of one.
-    char32_t next_code_point(const std::string_view text, std::size_t& at)
-    {
-        constexpr char32_t invalid = 0xFFFFFFFF;
-
-        const auto byte = [&](const std::size_t i)
-        { return static_cast<unsigned char>(text[i]); };
-
-        const unsigned char lead = byte(at);
-        if (lead < 0x80)
-        {
-            ++at;
-            return lead;
-        }
-
-        const std::size_t length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3
-                                                : lead >= 0xC0     ? 2
-                                                                   : 0;
-        if (length == 0 || lead > 0xF4 || at + length > text.size()) return invalid;
-
-        char32_t code = lead & (0xFF >> (length + 1));
-        for (std::size_t i = 1; i < length; ++i)
-        {
-            if ((byte(at + i) & 0xC0) != 0x80) return invalid;
-            code = (code << 6) | (byte(at + i) & 0x3F);
-        }
-
-        static constexpr char32_t smallest[] = {0, 0, 0x80, 0x800, 0x10000};
-        if (code < smallest[length] || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return invalid;
-
-        at += length;
-        return code;
-    }
-
-    // Turtle's productions PN_CHARS_U and PN_CHARS.
-    bool is_pn_chars_u(const char32_t c)
-    {
-        static constexpr std::pair<char32_t, char32_t> ranges[] = {
-            {'A', 'Z'}, {'_', '_'}, {'a', 'z'}, {0x00C0, 0x00D6}, {0x00D8, 0x00F6}, {0x00F8, 0x02FF}, {0x0370, 0x037D}, {0x037F, 0x1FFF}, {0x200C, 0x200D}, {0x2070, 0x218F}, {0x2C00, 0x2FEF}, {0x3001, 0xD7FF}, {0xF900, 0xFDCF}, {0xFDF0, 0xFFFD}, {0x10000, 0xEFFFF}};
-        for (const auto& [first, last] : ranges)
-            if (c >= first && c <= last) return true;
-        return false;
-    }
-
-    bool is_pn_chars(const char32_t c)
-    {
-        return is_pn_chars_u(c) || c == '-' || (c >= '0' && c <= '9') || c == 0x00B7 || (c >= 0x0300 && c <= 0x036F) || (c >= 0x203F && c <= 0x2040);
-    }
-}
+using zelph::string::turtle::is_pn_chars;
+using zelph::string::turtle::is_pn_chars_u;
+using zelph::string::turtle::next_code_point;
 
 bool zelph::string::is_blank_label(const std::string_view label)
 {
@@ -284,10 +237,39 @@ namespace
     // therefore has to stay bare. Which of the two it is cannot be seen in
     // the string: a node can genuinely be named "A" or "_x", and printing
     // that bare made the line read back as a variable instead.
-    std::string mark_leaf(const zelph::network::Node node, const std::string& name)
+    //
+    // A name starting with a prefix in force would be read back as a
+    // prefixed name, which is the node of an IRI. If that is a different
+    // node than this one, the name is immediately written within quotes,
+    // just as mark_identifier writes a name that holds a guillemet: a name
+    // enclosed in quotes is a name regardless of its position. Asked behind
+    // a test of the first character of the name, so a name beginning with
+    // no such prefix incurs that test alone.
+    std::string mark_leaf(const zelph::network::Zelph* const z, const zelph::network::Node node, const std::string& name)
     {
         if (zelph::network::Zelph::is_var(node)) return name;
+        if (z->prefix_misreads(name, node) && zelph::string::prints_bare(name)) return "\"" + zelph::string::escape_atom(name) + "\"";
         return zelph::string::mark_identifier(name);
+    }
+
+    // What a node prints as through a name it carries: `text` is empty for
+    // a node lacking a name. A node shown by its name in the IRI language
+    // is written as the IRI it is, enclosed in angle brackets or using one
+    // of the predeclared prefixes, and without identifier marks: that form
+    // is not a name, and the marks would enclose it in quotes.
+    struct NamedLeaf
+    {
+        std::string name;
+        std::string text;
+        bool        iri{false};
+    };
+
+    NamedLeaf named_leaf(const zelph::network::Zelph* const z, const zelph::network::Node node, const std::string& lang)
+    {
+        NamedLeaf leaf;
+        leaf.name = z->get_formatted_name(node, lang, &leaf.iri);
+        if (!leaf.name.empty()) leaf.text = leaf.iri ? zelph::string::iri_reference(leaf.name) : mark_leaf(z, node, leaf.name);
+        return leaf;
     }
 
     // What a part prints as when nothing could be rendered for it. It is
@@ -371,8 +353,14 @@ namespace
 
             const zelph::network::FactStructure step = zelph::network::get_preferred_structure(z, fs.subject, 3);
             if (step.predicate == 0 || Zelph::is_var(step.predicate) || step.objects.size() != 1) return false;
-            const std::string name = z->get_formatted_name(step.predicate, lang);
-            if (name.empty() || !zelph::string::prints_bare(name) || !zelph::string::prints_bare(name + marker)) return false;
+            // A predicate shown as an IRI takes the marker in either of
+            // its two forms: positioned behind the closing bracket, or
+            // located behind a local name, which iri_reference writes
+            // exclusively where it does not conclude with a marker.
+            bool              iri  = false;
+            const std::string name = z->get_formatted_name(step.predicate, lang, &iri);
+            if (name.empty()) return false;
+            if (!iri && (!zelph::string::prints_bare(name) || !zelph::string::prints_bare(name + marker) || z->prefix_misreads(name, step.predicate))) return false;
 
             out.operand     = fs.subject;
             out.path_marker = marker;
@@ -381,8 +369,9 @@ namespace
 
         if (fs.predicate == z->get_node("nn", "zelph"))
         {
-            const std::string name = z->get_formatted_name(object, lang);
-            if (name.empty() || Zelph::is_var(object) || !zelph::string::prints_bare(name)) return false;
+            bool              iri  = false;
+            const std::string name = z->get_formatted_name(object, lang, &iri);
+            if (name.empty() || iri || Zelph::is_var(object) || !zelph::string::prints_bare(name) || z->prefix_misreads(name, object)) return false;
 
             out.operand  = fs.subject;
             out.net      = object;
@@ -534,19 +523,28 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
 
     // 2. Name Check
     // If the node has a direct name, use it.
-    std::string name = z->get_formatted_name(resolved, lang);
+    bool        iri_name = false;
+    std::string name     = z->get_formatted_name(resolved, lang, &iri_name);
     if (!name.empty())
     {
 #ifdef DEBUG_FORMAT_FACT
         z->diagnostic_stream() << indent << "[DEBUG node_to_string] Found name '" << name << "' for node " << resolved << std::endl;
 #endif
+        // A node named solely by its IRI prints as that IRI, in every
+        // session language. A display scheme lacks the means to write it.
+        if (iri_name)
+        {
+            result = iri_reference(name);
+            return;
+        }
+
         if (ctx->active && scheme_name_ok(ctx->tables->schemes[ctx->scheme], name))
         {
             ctx->expressible = true;
             ctx->atomic      = true;
         }
 
-        result = mark_leaf(resolved, name);
+        result = mark_leaf(z, resolved, name);
         return;
     }
 
@@ -803,8 +801,23 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
                             // The rendering is marked, so the name it is
                             // compared against has to be marked too -- else a
                             // plain name with a space came out as ("a b").
-                            if (elem_str != mark_leaf(eff_e, z->get_formatted_name(eff_e, lang)))
+                            if (elem_str != mark_leaf(z, eff_e, z->get_formatted_name(eff_e, lang)))
                                 elem_str = "(" + elem_str + ")";
+                        }
+
+                        // An element named `<`, `>`, `<=`, `>=` or `<=>`
+                        // prints without quotes in a statement, as the
+                        // grammar reads each as a single atom. Within a
+                        // list, those same characters serve to open and
+                        // close list structures, so in that context the
+                        // name appears enclosed in quotes. The longest
+                        // such element requires seven bytes including
+                        // its enclosing marks, and any rendering
+                        // exceeding that length is not considered.
+                        if (elem_str.size() <= 7)
+                        {
+                            const std::string bare = string::unmark_identifiers(elem_str);
+                            if (bare == "<" || bare == ">" || bare == "<=" || bare == ">=" || bare == "<=>") elem_str = "\"" + bare + "\"";
                         }
 
                         content += elem_str;
@@ -825,11 +838,25 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
                     // markers are still in `content` and would count as
                     // characters of their own -- which made even <7> look
                     // ambiguous.
+                    //
+                    // A list where the first element begins with "<", or
+                    // the final one ends with ">", is padded in the same
+                    // way: an IRI or a list at either end would otherwise
+                    // touch the bracket of the list, and "<<a> <b>>" is not
+                    // read back at all.
+                    //
+                    // The same goes for a list whose first element holds
+                    // a ">" before any blank, as the quoted name ">"
+                    // does, a name such as "x>y", and an arrow: the
+                    // compact rule would take the text up to that ">" as
+                    // a list of characters.
                     const std::string printed = string::unmark_identifiers(content);
                     const bool        compact = printed.size() > 1
                                              && printed.find_first_of(" \t\r\n>") == std::string::npos;
+                    const bool        angled  = !printed.empty() && (printed.front() == '<' || printed.back() == '>');
+                    const bool        claimed = printed.find('>') < printed.find_first_of(" \t\r\n");
 
-                    result = compact ? "< " + content + " >" : "<" + content + ">";
+                    result = compact || angled || claimed ? "< " + content + " >" : "<" + content + ">";
                 }
                 return;
             }
@@ -1265,7 +1292,7 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
                 network::Node eff_e = resolve_var(e);
                 // Compare against the MARKED name, as the S-P-O formatter
                 // does: the rendering of a plain name is marked.
-                if (elem_str != mark_leaf(eff_e, z->get_formatted_name(eff_e, lang)))
+                if (elem_str != mark_leaf(z, eff_e, z->get_formatted_name(eff_e, lang)))
                 {
                     elem_str = "(" + elem_str + ")";
                 }
@@ -1388,7 +1415,7 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
         }
         else
         {
-            result              = "≈" + mark_leaf(sugar.net, sugar.net_name) + "(" + operand + ")";
+            result              = "≈" + mark_leaf(z, sugar.net, sugar.net_name) + "(" + operand + ")";
             ctx->self_delimited = true;
         }
         return;
@@ -1633,7 +1660,8 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
     if (denotes_self_fact())
     {
         const network::Node rel_node = resolve_var(fact_predicate());
-        const std::string   rel_name = z->get_formatted_name(rel_node, lang);
+        bool                rel_iri  = false;
+        const std::string   rel_name = z->get_formatted_name(rel_node, lang, &rel_iri);
         // A numeric comparison of a number against itself, `&5 zelph:eq &5`,
         // constitutes a coincidence of value and no marker, just as
         // `&5 == &5` does, which arithmetic modules register verbose
@@ -1641,7 +1669,11 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
         // responsible for this. Determined by the node, via its name within
         // `zelph`: a name it holds in a different language refers to the
         // identical comparison.
-        if (string::selffact_sugar_safe(rel_name) && !z->selffact_sugar_suppressed(rel_node)
+        //
+        // A predicate that prints as an IRI or with a prefix keeps the
+        // statement in full as well: the sugar would put a second colon,
+        // or an angle bracket, right behind its own.
+        if (!rel_iri && !z->reads_as_prefixed_name(rel_name) && string::selffact_sugar_safe(rel_name) && !z->selffact_sugar_suppressed(rel_node)
             && network::numeric_relation_named(z->get_name(rel_node, "zelph", false)) == network::NumericRelation::none)
         {
             self_fact_sugar = true;
@@ -1713,7 +1745,7 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
             network::Node eff_subj = resolve_var(subject);
             std::string   raw_name = z->get_formatted_name(eff_subj, lang);
             // Compare the formatted string with the MARKED raw name
-            if (s_str != mark_leaf(eff_subj, raw_name))
+            if (s_str != mark_leaf(z, eff_subj, raw_name))
             {
                 needs_parens = true;
             }
@@ -1729,11 +1761,10 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
         // Here we can assume relations are mostly named or simple, preventing deep noise
         relation = resolve_var(relation);
 
-        std::string raw_rel_name = z->get_formatted_name(relation, lang);
-        if (!raw_rel_name.empty())
+        if (NamedLeaf leaf = named_leaf(z, relation, lang); !leaf.text.empty())
         {
             // Relation has a name -> mark it manually, as we didn't recurse
-            relation_name = mark_leaf(relation, raw_rel_name);
+            relation_name = std::move(leaf.text);
             if (ctx->path_marker) relation_name += ctx->path_marker;
         }
         else
@@ -1791,7 +1822,7 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
                 network::Node eff_obj  = resolve_var(object);
                 std::string   raw_name = z->get_formatted_name(eff_obj, lang);
                 // Compare formatted string with MARKED raw name
-                if (o_str != mark_leaf(eff_obj, raw_name))
+                if (o_str != mark_leaf(z, eff_obj, raw_name))
                 {
                     o_str = "(" + o_str + ")";
                 }
@@ -1818,7 +1849,7 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
         // keep the predicate a node reference, and the quoting rules could
         // not say anything about a name that starts with a colon, since
         // every self-fact looked like one.
-        result = ":" + mark_leaf(self_fact_rel, self_fact_pred) + (ctx->path_marker ? ctx->path_marker : "") + " " + subject_name;
+        result = ":" + mark_leaf(z, self_fact_rel, self_fact_pred) + (ctx->path_marker ? ctx->path_marker : "") + " " + subject_name;
     else if (application)
         result = subject_name + "(" + objects_name + ")";
     else

@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <doctest/doctest.h>
 
+#include "network/reasoning.hpp"
 #include "test_helpers.hpp"
 
 #include <algorithm>
@@ -421,6 +422,58 @@ TEST_CASE("inline keyword: no expansion inside quoted atoms or comments")
         collector.clear();
         interactive.process(R"js(%(zelph/out (string "IK-CALLS-C-" ik-calls)))js");
         CHECK(any_output_contains(collector, "IK-CALLS-C-2")); });
+}
+
+// An IRI may hold "$" and parentheses, so the opener of an island can
+// reside within one, and there it opens nothing: the text between the angle
+// brackets is the IRI, character by character. Expanded, the island would
+// build its term, and the IRI would refer to a different resource than the
+// one written. The islands are those of math-syntax, which a script that
+// reads IRIs and writes terms imports.
+TEST_CASE("inline keyword: an opener inside an IRI opens nothing")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(".import math-syntax");
+    auto* const graph = interactive.graph();
+
+    interactive.process("x p <http://example.org/a$(island1)c>");
+    CHECK(graph->find_iri("http://example.org/a$(island1)c") != 0);
+    CHECK(graph->get_node("island1", "zelph") == 0);
+
+    // A single-letter scheme initiates an IRI as well.
+    interactive.process("x q <k:$(island2)>");
+    CHECK(graph->find_iri("k:$(island2)") != 0);
+    CHECK(graph->get_node("island2", "zelph") == 0);
+}
+
+// Only a span that constitutes an IRI is passed over. An island within a
+// list, an island positioned behind an IRI on the same line, and an island
+// located behind a quoted name that holds the beginning of an IRI all open
+// as they previously did before IRIs were read. In the last line, only the
+// quotation mark stands between "<u:" and the island; if taken as the start
+// of an IRI that runs to the closing bracket, it would hide the island.
+TEST_CASE("inline keyword: an island outside an IRI opens, in a list, behind an IRI and behind a quoted name")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process(R"js(%(var ik-calls 0))js");
+        interactive.process(R"js(%(zelph/register-keyword "$(" ")" (fn [t] (++ ik-calls) (zelph/resolve (string/trim t)))))js");
+
+        collector.clear();
+        interactive.process("x q <$( b ) k>");
+        CHECK(last_out_text(collector) == "x q <b k>");
+
+        interactive.process("x r <http://example.org/z> $( c )");
+        interactive.process("x s \"<u:\" $( d )");
+        interactive.process("x t <\"<u:\"$(e)>");
+
+        collector.clear();
+        interactive.process(R"js(%(zelph/out (string "IK-CALLS-" ik-calls)))js");
+        CHECK(any_output_contains(collector, "IK-CALLS-4"));
+
+        CHECK(janet_value(collector, interactive, R"((zelph/exists "x" "r" "c"))") == "true");
+        CHECK(janet_value(collector, interactive, R"((zelph/exists "x" "s" "d"))") == "true"); });
 }
 
 TEST_CASE("inline keyword: registration and use from an imported script")

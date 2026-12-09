@@ -1,6 +1,6 @@
 # Engine Requirements
 
-The mapping is built into an engine whose first application is mathematics: rules that derive arithmetic, polynomial identities, and the refutation of a conjecture, on workloads whose cost is measured down to the instruction. This page states what the mapping may presuppose about that engine, what its implementation must preserve unchanged, and through which tests its completion is checked. The requirements are specified; the section detailing what the engine provides describes today’s engine. What they demand for blank nodes is implemented: the parser’s handling of blank nodes, the refusal of a blank node during a merge and as a predicate, and the test that holds the ids. One path does not refuse a blank node as a predicate yet: the bulk path of the importers, which only the Wikidata importer takes today, and which never receives a blank node from it.
+The mapping is built into an engine whose first application is mathematics: rules that derive arithmetic, polynomial identities, and the refutation of a conjecture, on workloads whose cost is measured down to the instruction. This page states what the mapping may presuppose about that engine, what its implementation must preserve unchanged, and through which tests its completion is checked. The requirements are specified; the section detailing what the engine provides describes today’s engine. What they demand for blank nodes is implemented: the parser’s handling of blank nodes, the refusal of a blank node during a merge and as a predicate, and the test that holds the ids. One path does not refuse a blank node as a predicate yet: the bulk path of the importers, which only the Wikidata importer takes today, and which never receives a blank node from it. What they demand for IRIs is also implemented: the parser’s handling of an IRI and of a prefixed name, including the scanners that pass over an IRI, and the registration of namespace rows, which creates no node.
 
 ## What the Engine Provides
 
@@ -54,10 +54,10 @@ Below the scale of a dump, readers write facts via the standard creation process
 
 ## The Parser
 
-- The new forms, the code that turns them into calls, and every walker of the syntax tree are introduced simultaneously; a kind of term that the emitter lacks knowledge of triggers an error and is never written as `nil`. For the blank node, this is accomplished: its form, the call it becomes, and the walkers were all introduced together, and the emitter reports a kind it does not recognize as an error.
-- The message of a syntax error names the text that failed.
+- The new forms, the code that turns them into calls, and every walker of the syntax tree are introduced simultaneously; a kind of term that the emitter lacks knowledge of triggers an error and is never written as `nil`. For the blank node and the IRI, this is accomplished: the form, the call it converts into, and the walkers were introduced together, and the emitter signals an error for a kind it does not know.
+- The message of a syntax error names the text that failed; for an IRI and a prefixed name, this is implemented.
 - `_:` leaves every test for a variable (implemented).
-- The commands that take a node as an argument (`.node`, `.name`, and the rest) gain understanding of the three forms and the `&` constants. They already accept a blank node in either of its two forms, and they create none ([Blank Nodes](blank-nodes.md#in-a-script)).
+- The commands that take a node as an argument (`.node`, `.name`, and the rest) gain understanding of the three forms and the `&` constants. They already accept a blank node in either of its two forms, and they create none ([Blank Nodes](blank-nodes.md#in-a-script)), and they accept an IRI, either within angle brackets or with a prefix.
 - A text enclosed in quotation marks is transmitted with its length across every layer ([Storage](storage.md#programming-interfaces)).
 
 ## Tests
@@ -66,10 +66,10 @@ The implementation is complete when these are satisfied, in addition to the exis
 
 | Test | Holds |
 |---|---|
-| display, then read | across the W3C suites and a fixed sample of Wikidata: every term printed according to the [guaranteed forms](notation.md#the-re-read-guarantee) is re-read as the identical node, under two session languages |
+| display, then read | across the W3C suites and a fixed sample of Wikidata: every term printed according to the [guaranteed forms](notation.md#the-re-read-guarantee) is re-read as the identical node, under two session languages (implemented for IRIs, with fixed examples) |
 | order keys and comparison against `cmp` | the existing property test, extended to include the order keys of SPARQL and `dec` terms, under both decimal and binary |
 | list conversion | zelph’s unique corner cases expressed as scripts of `_:label` statements and `.lists`; identical graphs with the shortcut enabled and disabled |
-| namespace table | for each namespace in the table: mapping a full IRI yields the same node that the split form gives |
+| namespace table | for each namespace in the table: mapping a full IRI yields the same node that the split form gives (implemented) |
 | constants | `&-0` and `&0.0` are `&0`; `(neg zint &0)` prints in full; display then read under decimal, binary, and the NAND substrate; `&1\x2e5` is an error |
 | value store | a lexical form with U+0000 through script, Janet, C, Rust, save and load; the content index after a load; a partial view excluding the section |
 | blank nodes | fixed inputs and their identifiers, ensuring the derivation cannot shift without notice (implemented) |

@@ -399,6 +399,9 @@ namespace zelph
         // See ScriptEngine::set_document_identity.
         DocumentIdentity _document_identity;
 
+        // See ScriptEngine::set_prefix_declarer.
+        PrefixDeclarer _prefix_declarer;
+
         // The thread that owns _janet_env. zelph/import must run here: the REPL
         // pipeline it delegates to executes Janet code in the main VM, which is
         // not usable from other Janet threads (each has its own VM).
@@ -442,6 +445,12 @@ namespace zelph
         network::Node      resolve_janet_arg_no_create(Janet arg) const;
         network::Node      resolve_janet_arg_no_create(Janet arg, const std::string& lang) const;
 
+        // An IRI that a statement writes, as the value its code hands to
+        // the function that takes the term (zelph/iri-ref), and the IRI
+        // that such a value holds.
+        static Janet iri_reference(std::string_view iri);
+        static bool  is_iri_reference(Janet arg, std::string_view* iri = nullptr);
+
         // --- Implemented in janet_api_graph.cpp ---
 
         static Janet fact_probe(const char* name, const bool asserted_only, int32_t argc, Janet* argv);
@@ -472,6 +481,11 @@ namespace zelph
         static Janet janet_cfun_zelph_blank_at(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_blank_id(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_node_kind(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_iri(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_iri_ref(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_iri_of(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_namespace(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_prefix(int32_t argc, Janet* argv);
 
         // --- Implemented in janet_api_facts.cpp ---
 
@@ -586,25 +600,31 @@ namespace zelph
 
         // --- Implemented in zelph_to_janet.cpp ---
 
-        static bool     split_path_marker(const std::string& token, std::string& base, std::string& mode);
-        static bool     atom_text(Janet arg, std::string& text);
-        static bool     is_path_ast(Janet node);
-        static bool     writes_path_marker(Janet node);
-        static NestedOp nested_condition_op(Janet node, const bool into_rules = true);
-        static NestedOp misplaced_condition_op(Janet node, const bool in_condition, const bool skip_rules = false, const bool skip_mentions = false);
-        NestedOp        set_literal_op(Janet node, const bool in_set = false) const;
-        bool            denotes_zelph_name(Janet token, const char* name) const;
-        bool            denotes_opaque_predicate(Janet token) const;
-        bool            focused_refutation(Janet node, const bool in_rule) const;
-        bool            writes_refuted_marking(Janet node) const;
-        static bool     takes_reference(Janet node);
-        NestedOp        explicit_condition_op(const Janet* parts, const int32_t count) const;
-        NestedOp        explicit_condition_op(Janet node) const;
-        NestedOp        written_out_condition_op(Janet node) const;
-        bool            reads_complete(const std::string& code) const;
-        std::string     build_smart_call(const std::string& func_name, const std::vector<Janet>& args, const std::string& role = "", const bool with_fact = false, const std::string& focused_code = "") const;
-        std::string     transform_arg(Janet arg_tuple) const;
-        std::string     blank_code(const std::string& token) const;
+        static bool        split_path_marker(const std::string& token, std::string& base, std::string& mode);
+        static bool        atom_text(Janet arg, std::string& text);
+        static bool        is_path_predicate(Janet arg);
+        bool               path_predicate(Janet arg, std::string& base_code, std::string& mode) const;
+        static bool        is_path_ast(Janet node);
+        static bool        writes_path_marker(Janet node);
+        static NestedOp    nested_condition_op(Janet node, const bool into_rules = true);
+        static NestedOp    misplaced_condition_op(Janet node, const bool in_condition, const bool skip_rules = false, const bool skip_mentions = false);
+        NestedOp           set_literal_op(Janet node, const bool in_set = false) const;
+        bool               denotes_zelph_name(Janet token, const char* name) const;
+        bool               denotes_opaque_predicate(Janet token) const;
+        bool               focused_refutation(Janet node, const bool in_rule) const;
+        bool               writes_refuted_marking(Janet node) const;
+        static bool        takes_reference(Janet node);
+        NestedOp           explicit_condition_op(const Janet* parts, const int32_t count) const;
+        NestedOp           explicit_condition_op(Janet node) const;
+        NestedOp           written_out_condition_op(Janet node) const;
+        bool               reads_complete(const std::string& code) const;
+        std::string        build_smart_call(const std::string& func_name, const std::vector<Janet>& args, const std::string& role = "", const bool with_fact = false, const std::string& focused_code = "") const;
+        std::string        transform_arg(Janet arg_tuple) const;
+        std::string        blank_code(const std::string& token) const;
+        static std::string iri_code(const std::string& iri);
+        void               refuse_malformed_terms(const std::vector<Janet>& args) const;
+        std::string        name_code(const std::string& bare) const;
+        bool               denoted_iri(Janet token, std::string& iri) const;
 
         // Set while the code for a QUERY is generated. A ground path within a
         // query functions as a reachability test, just as it does in a rule;

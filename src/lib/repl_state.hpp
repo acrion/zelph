@@ -196,12 +196,25 @@ namespace zelph::console
         // function owns, the path of the file, absolute from the moment
         // its reading began: a line of the file may change the working
         // directory before the first label asks.
+        //
+        // `prefixes` are the prefixes the file has declared up to this
+        // point, each associated with the IRI it denotes: a declaration
+        // remains in effect from its line to the end of the file, applying
+        // exclusively to the lines within that file. Neither a module it
+        // imports nor the script that imports it reads them.
         struct ScriptDocument
         {
-            std::string_view file;
-            std::string      identity;
+            std::string_view                   file;
+            std::string                        identity;
+            std::map<std::string, std::string> prefixes;
         };
         std::vector<ScriptDocument> documents;
+
+        // The prefixes declared on the lines of the session itself, which
+        // remain in effect for the rest of the session. Kept by .new,
+        // just as the identity is: they belong to the text that is read,
+        // not to the network.
+        std::map<std::string, std::string> session_prefixes;
 
         // The identity of a session script whose reading was
         // interrupted by a `.new`, for the lines behind that `.new`,
@@ -210,6 +223,9 @@ namespace zelph::console
         // in the file holds until the end of the file, persisting
         // through the reset in between.
         std::string resumed_identity;
+
+        // The prefixes of such a session script are maintained in the same way.
+        std::map<std::string, std::string> resumed_prefixes;
 
         // Depth of quiet processing scopes (the '?' result-query pre-pass):
         // while > 0, the input echo is suppressed like inside imports.
@@ -273,6 +289,14 @@ namespace zelph::console
             }
         }
         return state.session_identity;
+    }
+
+    // The prefixes that may be employed by a line under reading, in
+    // addition to the predeclared ones: those from the innermost script
+    // file, otherwise those from the session.
+    inline std::map<std::string, std::string>& prefixes_in_force(ReplState& state)
+    {
+        return state.documents.empty() ? state.session_prefixes : state.documents.back().prefixes;
     }
 
     // Whether a run writes the notice accounting for what it withheld.

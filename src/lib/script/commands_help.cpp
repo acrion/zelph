@@ -63,6 +63,7 @@ namespace zelph::console
             "  (from the shell) zelph --default '<line>' – Make a setting line a default of the process: it holds from the first line on and again after every .new (see .help .new)",
             "  .provides <id> [id2 ...]                  – Claim module IDs in the import registry",
             "  .identity [iri]                           – Show or set the identity of the document a line belongs to (its script file, otherwise the session), which its _:label blank nodes are named in",
+            "  .prefix [<prefix>: [<IRI>]]               – Declare a prefix for IRIs, as in .prefix ex: <http://example.org/>, or show the prefixes in force (see .help .prefix)",
 #ifndef __EMSCRIPTEN__
             "  .load <file>                              – Replace the network by a saved one (.bin), or import a Wikidata JSON dump (read from its .bin cache when the network is empty)",
             "  .load-partial <file|manifest> [...]       – Load selected chunks as a read-only partial view (see .help .load-partial)",
@@ -161,6 +162,12 @@ namespace zelph::console
             "          character, even inside an open quoted name: '#' there",
             "          makes it a comment line, '.' a command.",
             "",
+            "IRIs:     <http://example.org/alice> is the node of that IRI: a text between",
+            "          angle brackets that holds no blank and begins with a scheme and a",
+            "          colon. With a prefix, rdfs:label or ex:alice is the same kind of",
+            "          node; a name of that spelling is written in quotes (see .help .prefix).",
+            "          Any other text between angle brackets is a list: <a b c>, <abc>.",
+            "",
             "Queries:  Statements containing variables (A-Z, or starting with _ unless a",
             "          colon follows it: _:b0 is a blank node, see .help .identity).",
             "          Example:",
@@ -244,7 +251,11 @@ namespace zelph::console
                       "Inside a module (.import, zelph/import) the setting holds for the module's\n"
                       "own lines: when the import ends, the importer's language is back, also\n"
                       "after an error. A script run as 'zelph script.zph' is a session, and its\n"
-                      ".lang stays in force as a typed one would."},
+                      ".lang stays in force as a typed one would.\n"
+                      "\n"
+                      "The naming language <iri>, in which a node is named by its full IRI,\n"
+                      "cannot be the session language: an IRI is written between angle brackets\n"
+                      "under every language (.help .prefix)."},
 
             {".name", ".name <node|id> <new_name>\n"
                       "Sets the name of the node in the current language.\n"
@@ -257,6 +268,17 @@ namespace zelph::console
                       "Empty <new_name> is not allowed – use .delname to remove a name. A\n"
                       "<new_name> written bare as _:... is refused: that is a blank node and no\n"
                       "name, and a name of this spelling is written in quotes (\"_:b0\").\n"
+                      "\n"
+                      "The node can also be an IRI, written as a statement writes it: <IRI>, or\n"
+                      "with a prefix in force (.help .prefix). Where the command creates the node\n"
+                      "of a name that no node carries yet, it creates the node of an IRI as well,\n"
+                      "under the name and in the language that the namespace table gives it. An\n"
+                      "IRI is refused as <new_name>. A node gets an IRI as its name in the naming\n"
+                      "language <iri>, where the name is the IRI without its brackets:\n"
+                      ".name x <iri> http://example.org/x. That language takes absolute IRIs\n"
+                      "only, none that the namespace table maps onto another name, and it names\n"
+                      "named nodes only: a blank node, a statement, a variable and the text of a\n"
+                      "rule get no IRI.\n"
                       "\n"
                       "Giving a node a name another node already holds in that language MERGES\n"
                       "the two, with a warning naming both. That is how one says afterwards that\n"
@@ -816,6 +838,56 @@ namespace zelph::console
                           "anything, blocking all scripts that provide it.\n"
                           "The registry is cleared by .new and by a load that replaces the\n"
                           "network; a script whose import is under way keeps its IDs."},
+            {".prefix", ".prefix [<prefix>: [<IRI>]]\n"
+                        "Declares a prefix for IRIs, or shows the prefixes in force.\n"
+                        "\n"
+                        "An IRI is written between angle brackets, <http://example.org/alice>, and\n"
+                        "is the node of that IRI. After\n"
+                        "\n"
+                        "    .prefix ex: <http://example.org/>\n"
+                        "\n"
+                        "the token ex:alice is the same node. Four prefixes need no declaration, in\n"
+                        "every script and every session: rdf:, rdfs: and xsd: with the IRIs the W3C\n"
+                        "gave them, and zelph: for the engine's own vocabulary, so zelph:lt is the\n"
+                        "same comparison under every .lang. They cannot be declared for another\n"
+                        "IRI. A token whose prefix is not in force is a name: wd:Q42 under\n"
+                        ".lang wikidata is the node named so in that language.\n"
+                        "\n"
+                        "The prefix zelph: belongs to the engine. In the language zelph, a name\n"
+                        "under it exists only where the engine knows it: zelph:lt, zelph:le,\n"
+                        "zelph:gt, zelph:ge, zelph:eq and zelph:ne. Any other one is refused,\n"
+                        "whether it is written as a token, as an IRI under <https://zelph.org/ns#>,\n"
+                        "in quotes under .lang zelph, or given through .name: a name that the\n"
+                        "engine adds later never meets a node that a script made. A node that a\n"
+                        "loaded network names so is still found.\n"
+                        "\n"
+                        "What follows the prefix has to be a local name as Turtle writes one:\n"
+                        "letters, digits, '_', '-', '.', ':' and percent escapes, not beginning\n"
+                        "with '-' or '.' and not ending with '.'. Any other IRI is written between\n"
+                        "angle brackets. A name that begins with a prefix in force is written in\n"
+                        "quotes, \"rdf:type\", and zelph prints it that way.\n"
+                        "\n"
+                        "A declaration holds from its line to the end of the script file it stands\n"
+                        "in, and at the prompt for the rest of the session, also behind a .new or\n"
+                        "a .load. A file that another file imports reads only its own\n"
+                        "declarations, and what it declares ends with it. A prefix may be declared\n"
+                        "again and then stands for the new IRI. From Janet:\n"
+                        "(zelph/prefix \"ex\" \"http://example.org/\").\n"
+                        "\n"
+                        "Which node an IRI is, the namespace table decides: the module rdf\n"
+                        "(.import rdf) registers rows that map Wikidata's IRIs onto the names\n"
+                        "zelph networks use, so <http://www.wikidata.org/entity/Q42> is the node\n"
+                        "Q42 of .lang wikidata, and the engine's own row maps the IRIs under\n"
+                        "<https://zelph.org/ns#> onto the names of its vocabulary. An IRI that no\n"
+                        "row maps is a node named by the full IRI in the naming language <iri>.\n"
+                        "That node prints as <IRI>, or with rdf:, rdfs: or xsd:, under every\n"
+                        ".lang, unless it carries a name in another language. A module that\n"
+                        "registers rows is imported before the first IRI of its namespaces is\n"
+                        "written: a row that would give the IRI of a node of the network another\n"
+                        "name is refused.\n"
+                        "\n"
+                        "Without an argument the command lists the prefixes in force for its line;\n"
+                        "with a prefix alone it shows the IRI the prefix stands for."},
             {".identity", ".identity [iri]\n"
                           "Shows or sets the identity of the document that the line belongs to, as a\n"
                           "document of blank nodes. A blank node is written _:label, and a label\n"

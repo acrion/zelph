@@ -26,6 +26,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "script/script_engine_impl.hpp"
 
 #include "network/reasoning.hpp"
+#include "string/iri.hpp"
 #include "string/string_utils.hpp"
 
 #include <janet.h>
@@ -214,6 +215,37 @@ namespace zelph
                 out += c;
                 ++i;
                 continue;
+            }
+
+            // An opener located within an IRI does not open anything: an
+            // IRI can contain "$", which serves as the opener of an island.
+            // Asked here, where an opener was found, and not at every "<"
+            // along the way, so a line lacking such an opener incurs no
+            // cost for it. The IRI began at a "<" with nothing -- neither a
+            // blank, a ">" nor a quotation mark -- between it and this
+            // position, and extends to the next ">". Only a span that is an
+            // IRI is passed through, so a list written between the same
+            // brackets keeps the islands it holds.
+            {
+                std::size_t stretch = i;
+                while (stretch > 0)
+                {
+                    const char before = input[stretch - 1];
+                    if (before == ' ' || before == '\t' || before == '\r' || before == '\n' || before == '>' || before == '"') break;
+                    --stretch;
+                }
+
+                std::size_t span_end = 0;
+                for (std::size_t at = stretch; at < i && span_end == 0; ++at)
+                    if (input[at] == '<')
+                        if (const std::size_t span = string::iri_span_length(input, at); span != 0) span_end = at + span;
+
+                if (span_end > i)
+                {
+                    out.append(input, i, span_end - i);
+                    i = span_end;
+                    continue;
+                }
             }
 
             if (!_island_recording)

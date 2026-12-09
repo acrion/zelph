@@ -32,9 +32,11 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace zelph
 {
@@ -211,11 +213,78 @@ namespace zelph
         _n->diagnostic(oss.str());
     }
 
+    namespace
+    {
+        // The value of zelph/iri-ref: the bytes of an IRI behind their
+        // length.
+        struct IriReference
+        {
+            std::size_t length;
+        };
+
+        std::string_view iri_reference_text(void* const p)
+        {
+            const auto* const reference = static_cast<const IriReference*>(p);
+            return {reinterpret_cast<const char*>(reference + 1), reference->length};
+        }
+
+        void iri_reference_tostring(void* const p, JanetBuffer* const buffer)
+        {
+            const std::string_view iri = iri_reference_text(p);
+            janet_buffer_push_u8(buffer, '<');
+            janet_buffer_push_bytes(buffer, reinterpret_cast<const uint8_t*>(iri.data()), static_cast<int32_t>(iri.size()));
+            janet_buffer_push_u8(buffer, '>');
+        }
+
+        const JanetAbstractType iri_reference_type = {
+            "zelph/iri-ref",
+            nullptr,                // gc
+            nullptr,                // gcmark
+            nullptr,                // get
+            nullptr,                // put
+            nullptr,                // marshal
+            nullptr,                // unmarshal
+            iri_reference_tostring, // tostring
+            nullptr,                // compare
+            nullptr,                // hash
+            nullptr,                // next
+            nullptr,                // call
+            nullptr,                // length
+            nullptr,                // bytes
+        };
+    }
+
+    // An IRI that a statement writes arrives at the function taking the
+    // term as a value of its own, and turns into a node there, where a
+    // name becomes one: zelph/fact resolves its strings after its other
+    // arguments were evaluated, and an IRI evaluated to its node as an
+    // argument would be created before the terms behind it. A session that
+    // writes the comparison `zelph:lt`, which is a prefixed name now,
+    // assigns numbers to its nodes as it did when the token was a name.
+    Janet ScriptEngine::Impl::iri_reference(const std::string_view iri)
+    {
+        auto* const reference = static_cast<IriReference*>(janet_abstract(&iri_reference_type, sizeof(IriReference) + iri.size()));
+        reference->length     = iri.size();
+        std::memcpy(reference + 1, iri.data(), iri.size());
+        return janet_wrap_abstract(reference);
+    }
+
+    bool ScriptEngine::Impl::is_iri_reference(Janet arg, std::string_view* const iri)
+    {
+        if (!janet_checktype(arg, JANET_ABSTRACT)) return false;
+
+        void* const abstract = janet_unwrap_abstract(arg);
+        if (janet_abstract_type(abstract) != &iri_reference_type) return false;
+        if (iri != nullptr) *iri = iri_reference_text(abstract);
+        return true;
+    }
+
     // Converts Janet Types to Nodes.
     network::Node ScriptEngine::Impl::resolve_janet_arg(Janet arg)
     {
         if (janet_checktype(arg, JANET_ABSTRACT) || janet_checktype(arg, JANET_NUMBER))
         {
+            if (std::string_view iri; is_iri_reference(arg, &iri)) return _n->iri(iri);
             return zelph_unwrap_node(arg);
         }
         else if (janet_checktype(arg, JANET_STRING))
@@ -267,6 +336,7 @@ namespace zelph
     {
         if (janet_checktype(arg, JANET_ABSTRACT) || janet_checktype(arg, JANET_NUMBER))
         {
+            if (std::string_view iri; is_iri_reference(arg, &iri)) return _n->find_iri(iri);
             return zelph_unwrap_node(arg);
         }
         else if (janet_checktype(arg, JANET_STRING))

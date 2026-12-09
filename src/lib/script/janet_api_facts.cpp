@@ -532,7 +532,7 @@ namespace zelph
                 // It is looked up the way zelph/fact resolved it, without
                 // creating anything. A value that refers to no part of the rule
                 // is refused below.
-                if (janet_checktype(items[1], JANET_STRING))
+                if (janet_checktype(items[1], JANET_STRING) || is_iri_reference(items[1]))
                 {
                     part = s_instance->resolve_janet_arg_no_create(items[1], s_instance->_n->lang());
                 }

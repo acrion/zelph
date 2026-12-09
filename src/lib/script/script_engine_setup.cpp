@@ -165,6 +165,32 @@ namespace zelph
                                                                                                               ":blank for a blank node, :fact for a node whose id is the hash of its parts (a statement, a set constant), :variable for a variable, "
                                                                                                               "and :set-pattern, :recipe or :template for the three kinds of rule text. nil for a value that is no node. Allowed on every thread.");
 
+        janet_def(_janet_env, "zelph/iri", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_iri>), "(zelph/iri iri)\nThe node of an IRI, creating it if needed: what `<iri>` is in a script. "
+                                                                                                  "The namespace table decides which node that is: where a row registered with zelph/namespace applies to the IRI, the node of the name the row forms, in the row's language; "
+                                                                                                  "otherwise the node named by the full IRI in the language \"<iri>\". An IRI never is a core node. "
+                                                                                                  "An IRI under <https://zelph.org/ns#> that is no name of the engine's vocabulary is an error. "
+                                                                                                  "A text that is no absolute IRI is an error. On a thread other than the main thread it only looks the node up, and an IRI that has no node yet is refused there.");
+
+        janet_def(_janet_env, "zelph/iri-ref", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_iri_ref>), "(zelph/iri-ref iri)\nAn IRI as a value that zelph/fact and the other functions of a statement take in the place of a name, "
+                                                                                                          "and resolve as zelph/iri does where they resolve a name. Emitted by the parser for an IRI and for a prefixed name; "
+                                                                                                          "it creates no node, so a statement creates its nodes in the order it always did. Not needed in hand-written Janet: use zelph/iri. Allowed on every thread.");
+
+        janet_def(_janet_env, "zelph/iri-of", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_iri_of>), "(zelph/iri-of node)\nThe canonical IRI of a node as a string, or nil for a node that has none: its name in the language \"<iri>\", "
+                                                                                                        "or the namespace of a row of the namespace table followed by the rest of its name in the row's language. "
+                                                                                                        "(zelph/iri (zelph/iri-of node)) is the node again. Where several IRIs name the node, as two rows may form the same name, "
+                                                                                                        "the one that comes first in the order of its bytes. node is a node, an id or a name, and is never created. Allowed on every thread.");
+
+        janet_def(_janet_env, "zelph/namespace", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_namespace>), "(zelph/namespace namespace language name-prefix pattern)\nRegister a row of the namespace table: an IRI that begins with namespace and whose rest, the local name, "
+                                                                                                              "matches pattern as a whole is the node named name-prefix plus local name in language. Of several such rows the one with the longest namespace applies. "
+                                                                                                              "pattern is a small regular expression over ASCII: single characters, classes such as [A-Za-z0-9_-], *, + and ?, groups and |. "
+                                                                                                              "Refused: any other pattern, a namespace that is no absolute IRI or lies within <https://zelph.org/ns#>, the language \"<iri>\", "
+                                                                                                              "and a row that would give the IRI of a node the network holds another name (register a row before the first IRI of its namespace). "
+                                                                                                              "The same row again changes nothing; another row for a namespace through which nodes were mapped is not taken, with a note. Creates no node. Main thread only.");
+
+        janet_def(_janet_env, "zelph/prefix", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_prefix>), "(zelph/prefix prefix iri)\nDeclare a prefix, as the .prefix command does: (zelph/prefix \"ex\" \"http://example.org/\") makes ex:alice the IRI <http://example.org/alice>. "
+                                                                                                        "The declaration holds from here to the end of the script file that is being read, and for the rest of the session when no file is; "
+                                                                                                        "a module's declarations do not reach the script that imports it. The prefixes rdf, rdfs, xsd and zelph are predeclared and cannot be declared for another IRI. Main thread only.");
+
         janet_def(_janet_env, "zelph/lookup", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_lookup>), "(zelph/lookup name &opt lang)\nThe node that already carries the name in lang (default: the current language), or nil. Unlike zelph/resolve it creates nothing. "
                                                                                                         "A variable carrying the name is not its node, and a core spelling (\"~\", \"=>\") gives the core node in every language. Allowed on every thread.");
 
@@ -325,7 +351,7 @@ namespace zelph
                                                                                                               "inspect rule structure; use zelph/exists to ask about the data. Takes a trailing :exact as zelph/exists does.");
 
         janet_def(_janet_env, "zelph/name", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_name>), "(zelph/name node &opt lang :strict)\nReturn the name of a node in lang (default: the current language) as a string, or nil if unnamed. "
-                                                                                                    "Without a name in lang it falls back to the node's name in English, then in zelph, then in any other language; "
+                                                                                                    "Without a name in lang it falls back to the node's name in English, then in zelph, then in any other language, and last in \"<iri>\", where the name is the node's IRI; "
                                                                                                     "with a trailing :strict it does not, and a node without a name in lang gives nil. A core node answers with its spelling in every language.");
 
         janet_def(_janet_env, "zelph/lang", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_lang>), "(zelph/lang &opt lang)\nThe current language, as .lang shows it. With an argument, set it as .lang <lang> does and return the previous one. "
@@ -641,6 +667,7 @@ namespace zelph
         // 8. :unquote -> ,identifier (Reference to a Janet variable)
         // 9. :selffact -> :pred X (self-fact sugar: desugars to (X pred X))
         // 10. :blank -> _:label or _:@id (a blank node)
+        // 11. :iri -> <scheme:...> (an IRI, including the path marker that might come after it)
         // Returns tagged tuples like [:atom "val"], [:list-compact "val"] or [:nested sub-stmt...] for C++ processing
         //
         // The grammar is expressed through adjacent string literals, which
@@ -862,6 +889,28 @@ namespace zelph
                 #    Characters are stored reversed internally (LSB-first for numbers).
                 :tag-list-compact (group (* (constant :list-compact) (* "<" (capture (some (if-not (set "> \t\r\n") 1))) ">")))
 
+                # An IRI: a text enclosed within angle brackets that holds
+                # no blank and begins with a scheme and its colon, the
+                # scheme being a letter followed by letters, digits, "+",
+                # "-" and ".". Every other text lacking a blank stays the
+                # compact list above. What the text must be beyond that is
+                # checked where it becomes a call, so that a malformed IRI
+                # results in an error that names it and is never read as a
+                # list of its characters. A path marker may appear after
+                # the closing bracket, just as it may appear after the name
+                # of a predicate.
+                :iri-text (* (range "az" "AZ") (any (choice (range "az" "AZ" "09") (set "+-."))) ":" (any (if-not (set "> \t\r\n") 1)))
+                :tag-iri (group (* (constant :iri) "<" (capture :iri-text) ">" (? (capture (choice "⁺" "∗")))))
+
+                # Both forms begin with "<", and each is attempted
+                # exclusively behind a check for that character: a value
+                # commencing with any different one incurs the cost of the
+                # test and nothing further. An IRI continues with a letter,
+                # and it is attempted only after a test of that second
+                # character, so a list of digits such as <10> incurs no
+                # more than this single test.
+                :tag-angle (* (> 0 "<") (choice (* (> 1 (range "az" "AZ")) :tag-iri) :tag-list-compact))
+
                 )zph"
                                 R"zph(# Recursive definitions need forward declaration in PEG if simple recursive descent isn't enough,
                 # but Janet PEG handles this via the :val-any choice reference.
@@ -999,7 +1048,7 @@ namespace zelph
 
                 # Value order:
                 # Check lists first so "<" starts a list if possible.
-                :val-any (choice :tag-focused :tag-negation :tag-approx :tag-selffact :tag-var :tag-unquote :tag-number :tag-list-compact :tag-list-nodes :tag-collection :tag-atom :star-atom :tag-nested :tag-set)
+                :val-any (choice :tag-focused :tag-negation :tag-approx :tag-selffact :tag-var :tag-unquote :tag-number :tag-angle :tag-list-nodes :tag-collection :tag-atom :star-atom :tag-nested :tag-set)
 
                 # A statement is a sequence of values separated by whitespace
                 # Used inside ( ... ) and at top level for facts

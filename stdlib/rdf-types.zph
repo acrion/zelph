@@ -1,0 +1,19 @@
+# rdf-types.zph - the classes of RDF data as classes within zelph
+#
+# rdf:type is an IRI node just like any other, and deliberately not
+# zelph's own relation ~; the core relation also carries the declarations
+# of the engine, so a query X ~ Y over imported data would answer those
+# declarations in addition to the classes of the data. The two relations
+# therefore remain distinct unless a session explicitly requests the
+# bridge.
+#
+# A session seeking to include the classes of RDF data in rules written
+# over ~ imports this module. It holds the single bridging rule: whatever
+# has an rdf:type C is an instance of C.
+#
+# The prefix rdf: is predeclared in every script, so the rule requires
+# neither declaration nor any other module.
+
+.provides rdf-types
+
+(X rdf:type C) => (X ~ C)

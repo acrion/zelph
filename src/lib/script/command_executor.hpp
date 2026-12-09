@@ -93,6 +93,15 @@ namespace zelph::console
         // where "waiting for more lines" turns into "there are none".
         void finish_input();
 
+        // Declares a prefix for the document associated with the line
+        // being processed, just as the `.prefix` command does, and hands
+        // the engine the prefixes that are in force at that line
+        // (publish_prefixes): following a declaration, and each time the
+        // line being read belongs to a different document or the engine is
+        // a new one.
+        void declare_prefix(const std::string& prefix, const std::string& iri);
+        void publish_prefixes() const;
+
         // What a default of the process is a setting of: of the engine, which
         // .new creates afresh, or of the session, which .new keeps.
         enum class DefaultScope

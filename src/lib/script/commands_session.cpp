@@ -32,6 +32,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "platform/platform_utils.hpp"
 #include "repl_state.hpp"
 #include "script/script_engine.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 #include "versions.hpp"
@@ -401,12 +402,19 @@ namespace zelph::console
         // changed the directory beforehand assigned its labels the identity
         // of a file located elsewhere, resulting in nodes different from
         // those of the same script named by its absolute path.
+        //
+        // The file also brings its own prefixes: the ones in force for
+        // its lines are the ones it declares, and the engine receives
+        // them when the reading enters the file, and again those of the
+        // document around it when the reading leaves.
         struct DocumentScope
         {
             ReplState&  state;
+            const Impl& executor;
             std::string absolute;
-            DocumentScope(ReplState& s, const std::string& file, const bool resumed)
+            DocumentScope(ReplState& s, const Impl& e, const std::string& file, const bool resumed)
                 : state(s)
+                , executor(e)
             {
                 const std::filesystem::path path = platform::path_from_utf8(file);
                 if (path.is_relative())
@@ -420,15 +428,23 @@ namespace zelph::console
                 // identity the file possessed before it
                 // (ReplState::resumed_identity).
                 state.documents.push_back({absolute.empty() ? std::string_view(file) : std::string_view(absolute),
-                                           resumed ? std::move(state.resumed_identity) : std::string()});
+                                           resumed ? std::move(state.resumed_identity) : std::string(),
+                                           resumed ? std::move(state.resumed_prefixes) : std::map<std::string, std::string>()});
                 state.resumed_identity.clear();
+                state.resumed_prefixes.clear();
+                executor.publish_prefixes();
             }
             ~DocumentScope()
             {
-                if (state.reset_requested) state.resumed_identity = std::move(state.documents.back().identity);
+                if (state.reset_requested)
+                {
+                    state.resumed_identity = std::move(state.documents.back().identity);
+                    state.resumed_prefixes = std::move(state.documents.back().prefixes);
+                }
                 state.documents.pop_back();
+                executor.publish_prefixes();
             }
-        } document_scope{*_repl_state, resolved, !as_module && lines_done != 0};
+        } document_scope{*_repl_state, *this, resolved, !as_module && lines_done != 0};
 
         // The three suppressions that make a module a LIBRARY LOAD, each held
         // by an optional guard so that a session script simply does not take
@@ -1090,6 +1106,86 @@ namespace zelph::console
             _repl_state->session_identity = cmd[1];
         else
             _repl_state->documents.back().identity = cmd[1];
+    }
+
+    // The prefixes currently in force for the line being read are handed
+    // to the engine, which expands a prefixed name through them and prints
+    // a name in quotes that would otherwise be read as a prefixed name.
+    void CommandExecutor::Impl::publish_prefixes() const
+    {
+        const std::map<std::string, std::string>& declared = prefixes_in_force(*_repl_state);
+        _n->set_declared_prefixes(network::Zelph::Prefixes(declared.begin(), declared.end()));
+    }
+
+    // A declaration belongs to the document corresponding to its line:
+    // inside a script file it is active from that line onward until the
+    // file's end, and on a line of the session for the rest of the
+    // session (ReplState::documents, ReplState::session_prefixes). A
+    // prefix may be declared again, and thereafter refers to the new IRI
+    // starting from that line. The four predeclared prefixes keep their
+    // IRIs: whatever zelph prints using one of them must be read back as
+    // the identical node in every script.
+    void CommandExecutor::Impl::declare_prefix(const std::string& prefix, const std::string& iri)
+    {
+        if (prefix.empty())
+            throw std::runtime_error("The empty prefix cannot be declared: it applies behind \"^^\" only, in the datatype of a literal, and this engine does not read literals yet.");
+        if (!string::is_prefix_name(prefix))
+            throw std::runtime_error("\"" + prefix + "\" cannot be a prefix: a prefix begins with a letter, continues with letters, digits, \"_\", \"-\" and \".\", "
+                                                     "and does not end with \".\", as Turtle writes one.");
+        if (!string::is_absolute_iri(iri))
+            throw std::runtime_error("\"" + iri + "\" is not an absolute IRI: a prefix stands for the beginning of one, which starts with a scheme and a colon, as in \"http://example.org/\", "
+                                                  "and holds no blank, no control character and none of < > \" { } | ^ ` \\.");
+
+        for (const string::PredeclaredPrefix& known : string::predeclared_prefixes)
+        {
+            if (known.prefix != prefix) continue;
+            if (known.iri == iri) return;
+            throw std::runtime_error("The prefix \"" + prefix + ":\" is predeclared in every script and stands for <" + std::string(known.iri) + ">; it cannot be declared for another IRI.");
+        }
+
+        prefixes_in_force(*_repl_state)[prefix] = iri;
+        publish_prefixes();
+    }
+
+    // `.prefix ex: <http://example.org/>` declares a prefix, `.prefix ex:`
+    // shows what one represents, and `.prefix` by itself displays all prefixes
+    // in force for its line, with the predeclared ones appearing first.
+    void CommandExecutor::Impl::cmd_prefix(const std::vector<std::string>& cmd)
+    {
+        static const std::string usage = "Usage: .prefix [<prefix>: [<IRI>]], for example .prefix ex: <http://example.org/>";
+        if (cmd.size() > 3) throw std::runtime_error("Command .prefix: expected at most two arguments. " + usage);
+
+        const std::map<std::string, std::string>& declared = prefixes_in_force(*_repl_state);
+        if (cmd.size() == 1)
+        {
+            for (const string::PredeclaredPrefix& known : string::predeclared_prefixes)
+                _n->out_stream() << known.prefix << ": <" << known.iri << ">" << std::endl;
+            for (const auto& [prefix, iri] : declared)
+                _n->out_stream() << prefix << ": <" << iri << ">" << std::endl;
+            return;
+        }
+
+        if (cmd[1].empty() || cmd[1].back() != ':') throw std::runtime_error("Command .prefix: a prefix is written with its colon, as in \"ex:\". " + usage);
+        const std::string prefix = cmd[1].substr(0, cmd[1].size() - 1);
+
+        if (cmd.size() == 2)
+        {
+            for (const string::PredeclaredPrefix& known : string::predeclared_prefixes)
+            {
+                if (known.prefix != prefix) continue;
+                _n->out_stream() << known.prefix << ": <" << known.iri << ">" << std::endl;
+                return;
+            }
+            const auto found = declared.find(prefix);
+            if (found == declared.end()) throw std::runtime_error("Command .prefix: the prefix \"" + cmd[1] + "\" is not declared. " + usage);
+            _n->out_stream() << found->first << ": <" << found->second << ">" << std::endl;
+            return;
+        }
+
+        const std::string& written = cmd[2];
+        if (written.size() < 2 || written.front() != '<' || written.back() != '>')
+            throw std::runtime_error("Command .prefix: the IRI is written between angle brackets. " + usage);
+        declare_prefix(prefix, string::read_iri_reference(std::string_view(written).substr(1, written.size() - 2)));
     }
 
     void CommandExecutor::Impl::cmd_provides(const std::vector<std::string>& cmd)

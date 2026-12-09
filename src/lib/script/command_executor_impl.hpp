@@ -108,6 +108,9 @@ namespace zelph::console
         void cmd_import(const std::vector<std::string>& cmd) const;
         void cmd_provides(const std::vector<std::string>& cmd);
         void cmd_identity(const std::vector<std::string>& cmd);
+        void cmd_prefix(const std::vector<std::string>& cmd);
+        void declare_prefix(const std::string& prefix, const std::string& iri);
+        void publish_prefixes() const;
 
         // --- Implemented in commands_explore.cpp ---
 
@@ -131,7 +134,8 @@ namespace zelph::console
         // quotes or enclosed in them (blank_argument). The majority of
         // commands take their node immediately following their name.
         bool          blank_argument(const std::string& arg, std::size_t index, network::Node& node) const;
-        network::Node resolve_node(const std::string& arg, const std::string& lang, std::size_t index = 1) const;
+        bool          iri_argument(const std::string& arg, std::size_t index, network::Node& node, std::string* written = nullptr) const;
+        network::Node resolve_node(const std::string& arg, const std::string& lang, std::size_t index = 1, bool as_name = false) const;
         network::Node resolve_single_node(const std::string& arg, bool prioritize_id, std::size_t index = 1) const;
         std::string   try_parse_pattern(const std::string& pattern, std::string* why = nullptr) const;
         network::Node evaluate_pattern_read_only(const std::string& code);

@@ -387,6 +387,9 @@ the first naming one node in every language it is known by, the second one
 of zelph's own vocabulary (`!`, `~`, `=>`, …).
 The third is a [blank node](concepts.md#blank-nodes), given by the sixteen
 hexadecimal digits of its identifier, regardless of the names it may carry.
+A node printed as an [IRI](concepts.md#iris-and-prefixes), such as
+`<http://example.org/a>` or `rdf:type`, stays in the text: the IRI serves as
+its identifier across every language.
 
 Two properties are worth spelling out, because they are the point of the
 format:

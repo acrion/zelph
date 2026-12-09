@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "network/fact_structure.hpp"
 #include "network/reasoning.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 
 #include <janet.h>
@@ -635,7 +636,7 @@ namespace zelph
         const auto is_open = [](Janet arg)
         {
             if (janet_checktype(arg, JANET_SYMBOL)) return true;
-            if (janet_checktype(arg, JANET_STRING)) return false;
+            if (janet_checktype(arg, JANET_STRING) || is_iri_reference(arg)) return false;
             const network::Node nd = zelph_unwrap_node(arg);
             return nd == 0 || s_instance->_n->var_in_closure(nd);
         };
@@ -858,5 +859,96 @@ namespace zelph
 
         if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/node-kind", argc, argv, false, res);
         return res;
+    }
+
+    // (zelph/iri iri): the node corresponding to an IRI, as determined by
+    // the namespace table, created when the graph does not hold it. On a
+    // thread distinct from the main thread the node is merely looked up,
+    // just as zelph/resolve looks up a name there.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_iri(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 1);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/iri", argc, argv, true);
+
+        const std::string_view iri = janet_text(argv, 0);
+
+        network::Node n = 0;
+        if (std::this_thread::get_id() == s_instance->_main_thread_id)
+        {
+            n = s_instance->_n->iri(iri);
+        }
+        else
+        {
+            network::Zelph::require_absolute_iri(iri);
+            n = s_instance->_n->find_iri(iri);
+            if (n == 0) throw std::runtime_error("zelph/iri: <" + std::string(iri) + "> has no node, and creating one is main thread only.");
+        }
+
+        Janet res = zelph_wrap_node(n);
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/iri", argc, argv, false, res);
+        return res;
+    }
+
+    // (zelph/iri-ref iri): the value an IRI from a parsed statement is
+    // passed along as (Impl::iri_reference). It creates no node and makes
+    // no request of the graph.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_iri_ref(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 1);
+        return iri_reference(janet_text(argv, 0));
+    }
+
+    // (zelph/iri-of node): the canonical IRI of a node expressed as a
+    // string, or nil if the node lacks one (Zelph::iri_of). It only
+    // performs reads.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_iri_of(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 1);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/iri-of", argc, argv, true);
+
+        const network::Node n   = s_instance->resolve_janet_arg_no_create(argv[0]);
+        const std::string   iri = n == 0 ? std::string() : s_instance->_n->iri_of(n);
+
+        Janet res = iri.empty() ? janet_wrap_nil() : janet_stringv(reinterpret_cast<const uint8_t*>(iri.data()), static_cast<int32_t>(iri.size()));
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/iri-of", argc, argv, false, res);
+        return res;
+    }
+
+    // (zelph/namespace namespace language name-prefix pattern): registers
+    // a row within the namespace table (Zelph::register_namespace). The
+    // four parts are text, and the registration does not generate a node.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_namespace(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 4);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/namespace", argc, argv, true);
+
+        require_main_thread("zelph/namespace");
+
+        s_instance->_n->register_namespace({std::string(janet_text(argv, 0)), std::string(janet_text(argv, 1)), std::string(janet_text(argv, 2)), std::string(janet_text(argv, 3))});
+
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/namespace", argc, argv, false, janet_wrap_nil());
+        return janet_wrap_nil();
+    }
+
+    // (zelph/prefix prefix iri): declares a prefix for the document
+    // associated with the line currently being processed, just as
+    // `.prefix` does. The host decides which document that is
+    // (ScriptEngine::set_prefix_declarer).
+    Janet ScriptEngine::Impl::janet_cfun_zelph_prefix(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 2);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/prefix", argc, argv, true);
+
+        require_main_thread("zelph/prefix");
+        if (!s_instance->_prefix_declarer) throw std::runtime_error("zelph/prefix: this engine has not been told which document its lines belong to.");
+
+        s_instance->_prefix_declarer(std::string(janet_text(argv, 0)), std::string(janet_text(argv, 1)));
+
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/prefix", argc, argv, false, janet_wrap_nil());
+        return janet_wrap_nil();
     }
 }

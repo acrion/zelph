@@ -455,6 +455,8 @@ add_library(zelph_lib ${ZELPH_LIB_TYPE}
     network/fact_structure.hpp
     network/fact_structure_types.hpp
     network/manifest_loader.hpp
+    network/namespace_table.cpp
+    network/namespace_table.hpp
     network/network.hpp
     network/neural.cpp
     network/neural.hpp
@@ -484,15 +486,19 @@ add_library(zelph_lib ${ZELPH_LIB_TYPE}
     network/zelph.hpp
     network/zelph_impl.hpp
     network/zelph_index.cpp
+    network/zelph_iri.cpp
     network/zelph_persistence.cpp
 
     platform/platform_utils.cpp
     platform/platform_utils.hpp
 
+    string/iri.cpp
+    string/iri.hpp
     string/node_to_string.cpp
     string/node_to_string.hpp
     string/string_utils.cpp
     string/string_utils.hpp
+    string/turtle_chars.hpp
 
     wikidata/import_diagnostics.hpp
     wikidata/wikidata_token_encoder.hpp

@@ -388,6 +388,8 @@ namespace zelph::console
         { cmd_provides(c); };
         _command_map[".identity"] = [this](auto& c)
         { cmd_identity(c); };
+        _command_map[".prefix"] = [this](auto& c)
+        { cmd_prefix(c); };
         _command_map[".auto-run"] = [this](auto& c)
         { cmd_auto_run(c); };
         _command_map[".deductions"] = [this](auto& c)
@@ -469,6 +471,16 @@ void console::CommandExecutor::finish_input()
 console::CommandExecutor::DefaultScope console::CommandExecutor::apply_default(const std::vector<std::string>& cmd)
 {
     return _pImpl->apply_default(cmd);
+}
+
+void console::CommandExecutor::declare_prefix(const std::string& prefix, const std::string& iri)
+{
+    _pImpl->declare_prefix(prefix, iri);
+}
+
+void console::CommandExecutor::publish_prefixes() const
+{
+    _pImpl->publish_prefixes();
 }
 
 void console::CommandExecutor::require_full_graph_mode(const std::string& name) const

@@ -489,6 +489,7 @@ zelph supports two input modes that both create cons lists:
 
 2. **Compact Lists (continuous characters):** `<abc>`
    - **Syntax:** No spaces inside the brackets.
+   - **Unless it is an IRI:** a text that begins with a scheme followed by a colon is an [IRI](#iris-and-prefixes), not a list. A scheme consists of a letter followed by letters, digits, `+`, `-` or `.`, so `<a:b>` and `<http://example.org/a>` are IRIs, while `<abc>`, `<a-b>` and `<1a:b>` are lists.
    - **Semantics:** The input is split into individual characters. Each character is resolved to a named node (e.g. `"a"`, `"b"`, `"c"`), and these become the list elements.
    - **Construction detail:** Before building the cons list, the character sequence is **reversed**.
      So `"abc"` becomes the element vector `["c","b","a"]`, yielding:
@@ -709,7 +710,9 @@ reserved characters (`*`, `<`, `>`, `,`, quotes, `¬`), and it has to print
 without quotes, since the sugar has no place to put them. So a predicate
 named `&12` or `≈net` — which the parser reads as a number literal and as a
 neural condition — keeps the verbose form, as do `(&9 * &9)` and
-`x "is opposite of" x`.
+`x "is opposite of" x`. Likewise, a predicate that prints with a prefix, such
+as `rdf:type` and `zelph:lt`, keeps the verbose form: `x rdf:type x` prints in
+full.
 
 Modules can additionally exclude predicates from the display sugar via
 [`zelph/no-selffact-sugar`](janet.md#redefinable-hooks): the arithmetic and EML modules register their
@@ -720,7 +723,10 @@ term-forming operators, so a hash-consed coincidence like `(&1 + &1)` or
 
 The colon is **not** a reserved character: atoms with an _inner_ colon (URLs,
 `wd:Q5`-style names) are unaffected; only a leading colon in value position
-triggers the sugar. A node whose NAME begins with a colon is therefore
+triggers the sugar. Such a token becomes an [IRI](#iris-and-prefixes)
+exclusively when the segment preceding its colon is a prefix in force, as
+`rdf:` is in `rdf:type`.
+A node whose NAME begins with a colon is therefore
 printed quoted (`":foo" rel x`), because bare it would open the sugar
 instead — as a subject that is an arity error, and inside a multi-object
 fact the sugar would swallow the next object without a word. The colon of
@@ -748,6 +754,34 @@ Answer: _:@057f8a2add1418ab knows bob
 - **It merges with no other node.** A blank node can acquire a name via `.name`, yet it remains printed by its identifier; a name held by another node is refused, where two named nodes would merge instead.
 
 The commands that operate on a node, such as `.node`, `.out`, and `.name`, take a blank node in either form and create none. From Janet, `(zelph/blank identity label)` takes the identity of the document as an argument ([Janet API reference](janet.md#graph-construction-mutating)).
+
+## IRIs and Prefixes
+
+An IRI names a resource on the web, and in zelph it is a node just like any other: the node named by its IRI. This is the form zelph assigns to the IRIs of RDF data ([IRIs and the Namespace Table](rdf-spec/iris.md) defines it completely), and it serves equally well for a vocabulary of your own that others can reference.
+
+A text enclosed in angle brackets is an IRI if it holds no blank and begins with a scheme followed by a colon, such as `http:`; any other text within angle brackets stays a [list](#angle-brackets-lists). A **prefix** produces a shorter representation of the same node: following `.prefix ex: <http://example.org/>`, the token `ex:bob` denotes the IRI `<http://example.org/bob>`:
+
+```
+zelph> <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://example.org/bob>
+zelph> .prefix ex: <http://example.org/>
+zelph> ex:bob rdf:type ex:Person
+<http://example.org/bob> rdf:type <http://example.org/Person>
+zelph> .lang de
+de> X P ex:bob
+Answer: <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://example.org/bob>
+de> ex:bob P O
+Answer: <http://example.org/bob> rdf:type <http://example.org/Person>
+```
+
+- **An IRI stands wherever a name stands**: as a subject, a predicate or an object, inside a list, a set or a nested statement, and within the conditions and consequences of a rule. A path marker may be appended to it when it functions as the predicate, as in `X <http://example.org/partOf>⁺ Y`. The text enclosed within the brackets must be an absolute IRI as Turtle specifies it, using `\u` and `\U` as its sole escapes; a text that begins like an IRI but is not one is an error that names it, never a list of its characters.
+- **Four prefixes are predeclared** in every script and every session: `rdf:`, `rdfs:` and `xsd:` with the IRIs assigned by the W3C, and `zelph:` for the engine's own vocabulary, so `zelph:lt` refers to the [numeric comparison](logic.md#numeric-comparisons) under every `.lang`. They cannot be declared for any other IRI. `.prefix` alone lists the prefixes in force, `.prefix ex:` shows one, and from Janet `(zelph/prefix "ex" "http://example.org/")` declares one.
+- **A declaration remains in force until the end of its file.** In a script file, `.prefix` remains effective from its line to the end of that file; at the prompt and in piped input it remains in force for the rest of the session, even after `.new`. A module loaded via `.import` sees only its own declarations and the predeclared ones, and any declaration it makes ceases with it.
+- **A token whose prefix is not in force is a name**: `wd:Q42` under `.lang wikidata` refers to the item as long as nothing declares `wd:`. What comes after a prefix in force must be a local name as Turtle defines it, composed of letters, digits, `_`, `-`, `.`, `:` and percent escapes, neither starting with `-` or `.` nor ending with `.`; any other IRI must be written within angle brackets. A name with that spelling is enclosed in quotes, and zelph outputs it that way: `"rdf:type" is quoted` asserts a fact about the name `rdf:type`, not about the IRI.
+- **It prints in a form a script writes, in every language**: as `<IRI>`, or with `rdf:`, `rdfs:` or `xsd:` when the IRI resides in one of those namespaces, as demonstrated by the responses under `.lang de` above. A node that also carries a name in another language prints using that name, since the IRI appears last among the names zelph displays for a node.
+
+**The namespace table** decides which node an IRI refers to. Each row maps the IRIs of one namespace onto names in a naming language already in use by zelph networks, and an IRI not mapped by any row is the node named by its full IRI in a dedicated naming language, `<iri>`, which is not permitted to be the session language. One row is managed by the engine and needs no module: it maps `https://zelph.org/ns#` onto the names the engine recognizes in `zelph`, currently the six comparisons `zelph:lt`, `zelph:le`, `zelph:gt`, `zelph:ge`, `zelph:eq`, and `zelph:ne`, and any other name in `zelph` starting with `zelph:` is refused, as is an IRI from that namespace that yields none of those. The module `rdf` (`.import rdf`) registers the rows for Wikidata, ensuring that `<http://www.wikidata.org/entity/Q42>` is the node `Q42` in `.lang wikidata`, the node generated by the JSON import of Wikidata, and that `<http://www.wikidata.org/prop/P2738>` is the node named `p:P2738`. The rows are part of the network: `.new` and a load that replaces the network remove those registered by a module, while `.save` records those through which a node was mapped, excluding the engine’s own, so that a loaded network continues to map the same IRI to the same node even without the module. A module registers a row using `(zelph/namespace namespace language name-prefix pattern)` ([The Namespace Table](rdf-spec/iris.md#the-namespace-table)).
+
+The commands that take a node, such as `.node`, `.out` and `.name`, take an IRI in either form and look it up through the table; only `.name` creates the node, doing so where it would create the node associated with a name. A node gets an IRI as a name of its own in the language `<iri>`, written without brackets: `.name x <iri> http://example.org/x`. From Janet, `(zelph/iri "http://example.org/x")` finds or creates the node corresponding to an IRI, and `(zelph/iri-of node)` answers the IRI of a node ([Janet API reference](janet.md#graph-construction-mutating)).
 
 ## Creating a node graph
 

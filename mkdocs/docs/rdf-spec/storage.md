@@ -1,6 +1,6 @@
 # Storage and Programming Interfaces
 
-This page defines the location of the nodes of the mapping: the id classes they take, what a `.bin` stores of them, what a network records about itself, and the functions via which Janet, the C interface, and the Rust layer create and read them. Of this page, the class of blank nodes, the limit of the node counter at 2^58, the functions for blank nodes and for the kind of a node, and how a partial view handles a blank node are implemented; all other elements are specified but not yet implemented. A sentence about the present engine says "today".
+This page defines the location of the nodes of the mapping: the id classes they take, what a `.bin` stores of them, what a network records about itself, and the functions via which Janet, the C interface, and the Rust layer create and read them. Of this page, the class of blank nodes, the limit of the node counter at 2^58, the functions for blank nodes, for IRIs and for the kind of a node, the record of the namespace rows in the header, and how a partial view handles a blank node are implemented; all other elements are specified but not yet implemented. A sentence about the present engine says "today".
 
 ## Id Classes
 
@@ -66,6 +66,8 @@ The value store ([Literals](literals.md#the-value-store)) is saved as a distinct
 
 The header is read before a load replaces the graph, which enables `.load` to issue a warning about a conflicting substrate in a timely manner.
 
+The engine’s own row, the one associated with `https://zelph.org/ns#`, is never included among the recorded namespace rows: each engine holds it built in, and a load passes over a row for that namespace that a file holds ([The Rows](iris.md#the-rows)).
+
 In the session the substrate record is an annotation attached to the core node `nil`, keyed as `zelph:substrate`. An annotation is neither a node nor a fact, so writing the record changes no numbering, `.cleanup` cannot remove it, and no cluster records it; the copy in the header supports loads that do not read annotations.
 
 The marker indicating how labels were allocated is not included in these records: the label import writes it as a named node, just as it does today, and it is saved alongside the names. The name of this marker within the mapping remains an [open decision](open-decisions.md#a-marker-for-the-label-allocation).
@@ -95,13 +97,13 @@ The functions below are specified; the last column says what is available today.
 |---|---|---|---|---|
 | find or create a value node | `(zelph/literal lexical datatype &opt lang)` | `zelph_literal` | `Engine::literal` | – |
 | the lexical form, datatype, and tag of a value node | `(zelph/literal-parts node)` | `zelph_literal_parts` | `Engine::literal_parts` | – |
-| find or create the node associated with an IRI | `(zelph/iri iri)` | `zelph_iri` | `Engine::iri` | names only: `zelph/resolve`, `zelph_resolve`, `Engine::resolve` |
-| the canonical IRI of a node | `(zelph/iri-of node)` | `zelph_iri_of` | `Engine::iri_of` | – |
+| find or create the node associated with an IRI | `(zelph/iri iri)` | `zelph_iri` | `Engine::iri` | exists |
+| the canonical IRI of a node | `(zelph/iri-of node)` | `zelph_iri_of` | `Engine::iri_of` | exists |
 | find or create a blank node | `(zelph/blank identity label)`, `(zelph/blank-at identity ordinal)` | `zelph_blank`, `zelph_blank_at` | `Engine::blank`, `Engine::blank_at` | exists |
 | an existing blank node by its identifier | `(zelph/blank-id hex)` | – | – | exists |
 | the kind of a node | `(zelph/node-kind node)` | `zelph_node_kind` | `Engine::kind` | exists, excluding the kind of a literal |
 | build a list, read its elements | `(zelph/list …)`, `(zelph/car l)`, `(zelph/cdr l)` | `zelph_list`, `zelph_list_elements` | `Engine::list`, `Engine::elements` | exists |
-| declare a prefix, register a namespace row | `(zelph/prefix p iri)`, `(zelph/namespace …)` | – | – | – |
+| declare a prefix, register a namespace row | `(zelph/prefix p iri)`, `(zelph/namespace …)` | – | – | exists |
 | import an RDF document | `(zelph/import-rdf source options)`, `(zelph/read-turtle text options)` | `zelph_import_rdf` | `Engine::import_rdf` | – |
 | import a module from the standard library | `.import` within a script | `zelph_import` | `Engine::import` | Janet and the REPL only |
 | register an expander, a name reader, a display | `zelph/register-expander`, `zelph/register-class-expander`, `zelph/register-name-reader`, `zelph/register-datatype-display` | – | – | – |
@@ -113,6 +115,6 @@ The functions below are specified; the last column says what is available today.
 
 **From C and Rust.** A host program can perform every action listed above that does not involve Janet code: create and read terms, import documents and modules, expand, convert lists. It is unable to register an expander, a name reader, or a display, as these are functions of a module; it imports the module that carries out those duties. Today a C or Rust host cannot import a module at all, because the C interface leaves `.import` to scripts ([The C ABI](../capi.md)); `zelph_import` closes this gap, as `zelph_load` wraps `.load`.
 
-**Threads.** The rule of the C interface remains unchanged: the graph is tied to the thread that created the engine. Every function responsible for creating a node, registering an entry, or performing an import operates exclusively on that thread. The functions that only read (`zelph_literal_parts`, `zelph_node_kind`, `zelph_iri_of`, `zelph_name_in`, `zelph_lookup`) may be called from any thread, as reading functions may be today. On a thread other than the engine’s, `zelph/blank`, `zelph/blank-at`, `zelph_blank`, and `zelph_blank_at` only execute a lookup of a blank node and refuse one that the graph does not contain, exactly as `zelph/resolve` and `zelph_resolve` do for a name, whereas `zelph/blank-id` and `zelph/node-kind` are permissible from any thread; this behaviour is implemented.
+**Threads.** The rule of the C interface remains unchanged: the graph is tied to the thread that created the engine. Every function responsible for creating a node, registering an entry, or performing an import operates exclusively on that thread. The functions that only read (`zelph_literal_parts`, `zelph_node_kind`, `zelph_iri_of`, `zelph_name_in`, `zelph_lookup`) may be called from any thread, as reading functions may be today. On a thread other than the engine’s, `zelph/blank`, `zelph/blank-at`, `zelph_blank`, and `zelph_blank_at` only execute a lookup of a blank node and refuse one that the graph does not contain, exactly as `zelph/resolve` and `zelph_resolve` do for a name, whereas `zelph/blank-id` and `zelph/node-kind` are permissible from any thread; this behaviour is implemented. `zelph/iri` and `zelph_iri` perform the same for an IRI: on a thread other than the engine’s, they find the node corresponding to an IRI that the graph holds and refuse an IRI for which they would need to generate a node; this is also implemented.
 
 **Text.** Today, multiple layers separating a script from the graph end a text upon encountering the first zero byte: the bridge between Janet and the engine, the C interface, and the names writer. A lexical form including U+0000 would be cut by each of these layers. The mapping transmits length information across every layer for lexical forms; names are not impacted, as a text containing U+0000 never becomes a name ([Names](names.md#labels-that-do-not-become-names)).

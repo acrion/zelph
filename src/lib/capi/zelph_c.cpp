@@ -34,6 +34,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "network/neural.hpp"
 #include "network/reasoning.hpp"
 #include "network/rule_identity.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 
 #include <algorithm>
@@ -315,6 +316,48 @@ int32_t zelph_blank_at(zelph_engine* engine, const char* identity, const uint64_
 
     return guarded([&]
                    { return blank_node(engine, "zelph_blank_at", zelph::network::Zelph::blank_id(identity, zelph::network::Zelph::BlankSource::anonymous, ordinal), out_node); });
+}
+
+int32_t zelph_iri(zelph_engine* engine, const char* iri, zelph_node* out_node)
+{
+    if (!engine || !iri || !out_node) return fail(ZELPH_INVALID_ARGUMENT, "engine, iri and out_node are required");
+
+    return guarded([&]
+                   {
+        // On a thread distinct from the engine's, the node is merely
+        // looked up, just as zelph_resolve looks up a name there:
+        // creating it is a write.
+        if (std::this_thread::get_id() != engine->owner)
+        {
+            zelph::network::Zelph::require_absolute_iri(iri);
+            const zelph::network::Node existing = engine->interactive.graph()->find_iri(iri);
+            if (existing == 0)
+                return fail(ZELPH_RUNTIME_ERROR, std::string("zelph_iri: <") + iri + "> has no node, and creating one is main thread only.");
+            *out_node = existing;
+            return succeed();
+        }
+
+        *out_node = engine->interactive.graph()->iri(iri);
+        return succeed(); });
+}
+
+int32_t zelph_iri_of(zelph_engine* engine, const zelph_node node, char** out_iri)
+{
+    if (!engine || !out_iri) return fail(ZELPH_INVALID_ARGUMENT, "engine and out_iri are required");
+    *out_iri = nullptr;
+    if (!node) return fail(ZELPH_INVALID_ARGUMENT, "node is 0");
+
+    return guarded([&]
+                   {
+        const std::string iri = engine->interactive.graph()->iri_of(node);
+        if (iri.empty())
+            return succeed(); // a node lacking an IRI is not an error, it is an answer
+
+        char* copy = static_cast<char*>(std::malloc(iri.size() + 1));
+        if (!copy) return fail(ZELPH_RUNTIME_ERROR, "out of memory");
+        std::memcpy(copy, iri.c_str(), iri.size() + 1);
+        *out_iri = copy;
+        return succeed(); });
 }
 
 int32_t zelph_node_kind(zelph_engine* engine, const zelph_node node, int32_t* out_kind)

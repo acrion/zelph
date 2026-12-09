@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "script/syntax_errors.hpp"
 
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 
 #include <cstddef>
@@ -70,6 +71,7 @@ namespace zelph::script
             if (kind == "atom") return text;
             if (kind == "var") return text;
             if (kind == "blank") return text;
+            if (kind == "iri") return "<" + text + ">" + (len >= 3 && janet_checktype(data[2], JANET_STRING) ? std::string(reinterpret_cast<const char*>(janet_unwrap_string(data[2]))) : std::string());
             if (kind == "number") return "&" + text;
             if (kind == "unquote") return "," + text;
             if (kind == "list-compact") return "<" + text + ">";
@@ -113,7 +115,9 @@ namespace zelph::script
     {
         // Throws for the first blank token within `arg` that does not
         // represent a blank node, with the message a complete statement
-        // gets for it (string::read_blank_token).
+        // gets for it (string::read_blank_token). A text enclosed in
+        // angle brackets that begins as an IRI and is not one is
+        // refused in the same way (string::read_iri_reference).
         void refuse_malformed_blank(Janet arg)
         {
             const Janet* data;
@@ -125,6 +129,12 @@ namespace zelph::script
                 && std::string(reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]))) == "blank")
             {
                 zelph::string::read_blank_token(reinterpret_cast<const char*>(janet_unwrap_string(data[1])));
+                return;
+            }
+            if (len >= 2 && janet_checktype(data[1], JANET_STRING)
+                && std::string(reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]))) == "iri")
+            {
+                zelph::string::read_iri_reference(reinterpret_cast<const char*>(janet_unwrap_string(data[1])));
                 return;
             }
 

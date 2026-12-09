@@ -181,6 +181,13 @@ namespace zelph
         using DocumentIdentity = std::function<std::string()>;
         void set_document_identity(DocumentIdentity identity);
 
+        // Declares a prefix for the document to which the currently
+        // processed line belongs, just as the `.prefix` command does: the
+        // host is aware of which document that is and for how long the
+        // declaration remains valid. Supports zelph/prefix.
+        using PrefixDeclarer = std::function<void(const std::string& prefix, const std::string& iri)>;
+        void set_prefix_declarer(PrefixDeclarer declarer);
+
         void toggle_janet_logging();
 
         std::string get_janet_logging_status() const;

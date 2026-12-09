@@ -768,6 +768,31 @@ TEST_CASE("rule identity: a focus on a consequence written as a name or a variab
         } });
 }
 
+// A consequence written as an IRI, enclosed in angle brackets or prefixed,
+// takes the focus in the same way. The parser hands the focused IRI over
+// to dedup-rule as the value of zelph/iri-ref, and dedup-rule looks it up
+// via the namespace table, without creating anything, just as it looks up a
+// name. If not looked up, the IRI would be deemed no part of the rule: the
+// line would be refused as "not a rule and one of its parts", and nothing
+// would be built.
+TEST_CASE("rule identity: a focus on a consequence written as an IRI is a focus on that part")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process(".prefix ex: <http://example.org/>");
+        for (const std::string line : {"(X p Y) => (X q Y) *<http://example.org/alarm>", "(A p B) => (A q B) *<http://example.org/alarm>", "(X p Y) => (X q Y) *ex:alarm"})
+        {
+            CAPTURE(line);
+            collector.clear();
+            CHECK_NOTHROW(interactive.process(line));
+            CHECK(normalize(last_out_text(collector)) == "<http://example.org/alarm>");
+        }
+
+        collector.clear();
+        interactive.process(".list-rules");
+        CHECK(listed_rules(collector) == 1); });
+}
+
 TEST_CASE("rule identity: dedup-rule refuses a thunk that does not return a rule")
 {
     // The duplicate check compares the `=>` fact produced by the thunk and

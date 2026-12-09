@@ -889,6 +889,33 @@ TEST_CASE("opaque: a typed statement writes its nested statement as a mention")
         } });
 }
 
+// A predicate written as an IRI, enclosed in angle brackets or using a
+// prefix, keeps its arguments as mentions once it is declared opaque, just
+// as a predicate written as a name does: the parser looks the predicate up
+// via the namespace table. Looked up as a name, `ex:says` would be a node
+// named "ex:says" that nobody declared, and "Alice says that Bob likes tea."
+// would claim that Bob likes tea.
+TEST_CASE("opaque: a predicate written as an IRI or with a prefix keeps its arguments as mentions")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process("<http://example.org/says> ~ opaque");
+
+        SUBCASE("between angle brackets")
+        {
+            interactive.process("alice <http://example.org/says> (bob likes tea)");
+        }
+        SUBCASE("with a prefix")
+        {
+            interactive.process(".prefix ex: <http://example.org/>");
+            interactive.process("alice ex:says (bob likes tea)");
+        }
+
+        CHECK(answers_of(collector, interactive, "X likes tea").empty());
+        CHECK(answers_of(collector, interactive, "S <http://example.org/says> O") == std::vector<std::string>{"alice <http://example.org/says> (bob likes tea)"});
+        CHECK(explained(collector, interactive, "bob likes tea") == "bob likes tea [mentioned; not asserted]\n"); });
+}
+
 TEST_CASE("opaque: the subject of an opaque fact is a mention scope as well")
 {
     // Each argument position of an opaque predicate, including the

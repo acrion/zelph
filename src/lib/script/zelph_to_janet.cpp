@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "network/reasoning.hpp"
 #include "script/syntax_errors.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 
@@ -34,6 +35,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -62,7 +64,7 @@ namespace zelph
     }
 
     // Whether a PEG-AST argument constitutes a single token identifying a
-    // node -- an atom, a blank node or a variable, whether focused or not
+    // node -- an atom, a blank node, an IRI or a variable, whether focused or not
     // -- instead of a term that builds one. A Janet value counts as a
     // term: the outcome of an island is delivered as such, and whatever
     // the island produced is part of the term.
@@ -73,7 +75,7 @@ namespace zelph
         if (!janet_indexed_view(node, &data, &len) || len < 2 || !janet_checktype(data[0], JANET_KEYWORD)) return false;
         const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]));
         if (type == "focused") return is_plain_token(data[1]);
-        return type == "atom" || type == "var" || type == "blank";
+        return type == "atom" || type == "var" || type == "blank" || type == "iri";
     }
 
     // Returns true when a PEG-AST node refers to the node `text`, whether
@@ -207,8 +209,8 @@ namespace zelph
     // reads the syntax: a `=>` that a statement holds asks which
     // implications exist when its condition is a bare variable, or when it
     // holds a variable and none of its consequences can be asserted, each
-    // being a variable, a name different from `!`, a blank node, a set, or
-    // a collection.
+    // being a variable, a name different from `!`, a blank node, an IRI, a
+    // set, or a collection.
     static bool asks_implications_ast(const Janet* const data, const int32_t len)
     {
         const auto peel = [](Janet value)
@@ -236,7 +238,7 @@ namespace zelph
         {
             const Janet       consequence = peel(data[i]);
             const std::string type        = type_of(consequence);
-            if (type == "var" || type == "blank" || type == "set" || type == "collection" || (type == "atom" && !is_atom(consequence, "!"))) continue;
+            if (type == "var" || type == "blank" || type == "iri" || type == "set" || type == "collection" || (type == "atom" && !is_atom(consequence, "!"))) continue;
             return false;
         }
         for (int32_t i = 1; i < len; ++i)
@@ -314,7 +316,7 @@ namespace zelph
     }
 
     // Whether a claimed statement builds a part before the fact it states:
-    // an argument that is not an atom, a blank node or a variable --
+    // an argument that is not an atom, a blank node, an IRI or a variable --
     // specifically, a nested statement, a set, a collection, a list, a
     // number -- or a comma
     // list, whose members are asserted one after the other. The fact()
@@ -335,7 +337,7 @@ namespace zelph
             int32_t      part_len;
             if (!janet_indexed_view(data[i], &part, &part_len) || part_len < 1 || !janet_checktype(part[0], JANET_KEYWORD)) continue;
             const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(part[0]));
-            if (type != "atom" && type != "var" && type != "blank") return true;
+            if (type != "atom" && type != "var" && type != "blank" && type != "iri") return true;
         }
         return false;
     }
@@ -1445,10 +1447,7 @@ namespace zelph
         if (std::string(reinterpret_cast<const char*>(janet_unwrap_keyword(root_data[0]))) != "root" || root_len < 4) return false;
         if (_pImpl->explicit_condition_op(root_data + 1, root_len - 1) != NestedOp::None) return true;
 
-        std::string token;
-        std::string base;
-        std::string mode;
-        return Impl::atom_text(root_data[2], token) && Impl::split_path_marker(token, base, mode);
+        return Impl::is_path_predicate(root_data[2]);
     }
 
     // Whether, in the grammar's reading, a statement of these values is
@@ -1456,7 +1455,7 @@ namespace zelph
     // value stands independently -- such as a set, a collection, a list, a
     // focus, or a value positioned after a prefix (`¬`, `≈net`, `:p`). A
     // name remains pending until the rest of its statement is provided, as
-    // does a blank node, and
+    // does a blank node and an IRI, and
     // a group -- "(a p b)", or a comma-separated sequence "(a p b, c q d)"
     // -- functions as a term that also awaits completion, except in cases
     // where a statement may be a group: either as a condition within a comma
@@ -1475,7 +1474,7 @@ namespace zelph
 
         const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(value[0]));
         if (type == "nested" || type == "conjunction") return group;
-        return type != "atom" && type != "var" && type != "blank" && type != "unquote" && type != "number";
+        return type != "atom" && type != "var" && type != "blank" && type != "iri" && type != "unquote" && type != "number";
     }
 
     // Asked of the text as the grammar reads it, before the islands are
@@ -1567,6 +1566,52 @@ namespace zelph
         return !(text.size() >= 2 && text.front() == '"'); // a quoted atom is a literal name, never an operator
     }
 
+    // Whether the predicate of a statement carries a path marker: an atom
+    // that ends in one behind something else, or an IRI accompanied by a
+    // marker behind its closing bracket, [:iri "text" "marker"].
+    // Determined solely by the syntax.
+    bool ScriptEngine::Impl::is_path_predicate(Janet arg)
+    {
+        std::string token;
+        std::string base;
+        std::string mode;
+        if (atom_text(arg, token)) return split_path_marker(token, base, mode);
+
+        const Janet* data;
+        int32_t      len;
+        return janet_indexed_view(arg, &data, &len) && len == 3 && janet_checktype(data[0], JANET_KEYWORD)
+            && std::string(reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]))) == "iri";
+    }
+
+    // The same question, along with the two parts of the answer: the
+    // predicate's code without its marker, and the mode that the marker
+    // names. The predicate that the marker follows is read as it would be
+    // read by itself, meaning `wdt:P279∗` walks the predicate that
+    // `wdt:P279` is.
+    bool ScriptEngine::Impl::path_predicate(Janet arg, std::string& base_code, std::string& mode) const
+    {
+        std::string token;
+        std::string base;
+        if (atom_text(arg, token))
+        {
+            if (!split_path_marker(token, base, mode)) return false;
+            base_code = name_code(base);
+            return true;
+        }
+
+        const Janet* data;
+        int32_t      len;
+        if (!janet_indexed_view(arg, &data, &len) || len != 3 || !janet_checktype(data[0], JANET_KEYWORD)
+            || std::string(reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]))) != "iri")
+            return false;
+
+        // The marker by itself, behind a placeholder that the split
+        // requires in front of it.
+        if (!split_path_marker("p" + token_text(data[2]), base, mode)) return false;
+        base_code = iri_code(string::read_iri_reference(token_text(data[1])));
+        return true;
+    }
+
     // Does this argument stand for a path condition? The marker has no AST
     // node of its own -- it is a suffix on the PREDICATE token -- so the
     // statement has to be decomposed far enough to look at it. Asked of the
@@ -1594,7 +1639,7 @@ namespace zelph
 
         // [:nested subject predicate object ...] -- the same positions
         // build_smart_call reads.
-        return atom_text(data[2], token) && split_path_marker(token, base, mode);
+        return is_path_predicate(data[2]);
     }
 
     // Whether a statement or a condition anywhere within this value
@@ -1614,10 +1659,7 @@ namespace zelph
         {
             if (is_atom(data[2], "=>")) return false;
 
-            std::string token;
-            std::string base;
-            std::string mode;
-            if (atom_text(data[2], token) && split_path_marker(token, base, mode)) return true;
+            if (is_path_predicate(data[2])) return true;
         }
         if (type == "selffact" && is_path_ast(node)) return true;
 
@@ -1833,9 +1875,22 @@ namespace zelph
         // asserted `a q b` alongside it.
         const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]));
         if (type == "focused") return denotes_zelph_name(data[1], name);
-        if (type != "atom") return false;
+        if (type != "atom" && type != "iri") return false;
 
+        // An IRI, written within angle brackets or using a prefix, is the
+        // operator where the namespace table maps it onto that node, and,
+        // without a node yet, where it maps it onto that name.
         std::string text = token_text(data[1]);
+        if (type == "iri" || ((text.empty() || text.front() != '"') && _n->may_be_prefixed_name(text)))
+        {
+            if (std::string iri; denoted_iri(token, iri))
+            {
+                if (const network::Node found = _n->find_iri(iri); found != 0) return found == _n->get_node(name, "zelph");
+                const network::Zelph::IriName mapped = _n->map_iri(iri);
+                return mapped.language == "zelph" && mapped.name == name;
+            }
+        }
+
         if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
             text = string::unescape_atom(text.substr(1, text.size() - 2));
 
@@ -1843,6 +1898,34 @@ namespace zelph
         const network::Node found = _n->get_node(text, lang);
         if (found != 0) return found == _n->get_node(name, "zelph");
         return lang == "zelph" && text == name;
+    }
+
+    // Whether a token constitutes an IRI, and which one: the text
+    // enclosed within angle brackets, or a bare name whose prefix is in
+    // force. A name enclosed in quotes is a name. Throws the same
+    // exception as the statement would for a token that is neither a
+    // valid IRI nor a name.
+    bool ScriptEngine::Impl::denoted_iri(Janet token, std::string& iri) const
+    {
+        const Janet* data;
+        int32_t      len;
+        if (!janet_indexed_view(token, &data, &len) || len < 2 || !janet_checktype(data[0], JANET_KEYWORD)) return false;
+
+        const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]));
+        if (type == "iri")
+        {
+            iri = string::read_iri_reference(token_text(data[1]));
+            return true;
+        }
+        if (type != "atom") return false;
+
+        const std::string text = token_text(data[1]);
+        if (text.size() >= 2 && text.front() == '"') return false;
+
+        std::optional<std::string> expanded = _n->expand_prefixed_name(text);
+        if (!expanded) return false;
+        iri = std::move(*expanded);
+        return true;
     }
 
     // Whether a predicate token refers to a predicate declared as opaque,
@@ -1859,6 +1942,7 @@ namespace zelph
         if (!janet_indexed_view(token, &data, &len) || len < 2 || !janet_checktype(data[0], JANET_KEYWORD)) return false;
         const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]));
         if (type == "focused") return denotes_opaque_predicate(data[1]);
+        if (std::string iri; denoted_iri(token, iri)) return _n->is_opaque_predicate(_n->find_iri(iri));
         if (type != "atom") return false;
 
         std::string text = token_text(data[1]);
@@ -2013,7 +2097,10 @@ namespace zelph
         // and the predicate have been created, and the message would arrive
         // after the graph had already grown.
         if ((func_name == "zelph/fact" || func_name == "zelph/refute") && args.size() < 3)
+        {
+            refuse_malformed_terms(args);
             script::refuse_short_statement(role, args);
+        }
 
         // A marking that a claimed statement writes is itself claimed, and a
         // claimed marking serves as a refutation: it is constructed just like
@@ -2075,10 +2162,9 @@ namespace zelph
         // statement becomes the plain one-step fact, tagged.
         if (func_name == "zelph/fact" && args.size() >= 3)
         {
-            std::string token;
             std::string base;
             std::string mode;
-            if (atom_text(args[1], token) && split_path_marker(token, base, mode))
+            if (path_predicate(args[1], base, mode))
             {
                 // Exactly one object is the only shape a path condition has --
                 // evaluate_closure refuses the rest and says so. That is also
@@ -2094,17 +2180,17 @@ namespace zelph
                     // test, just as it does in a rule, and there is no need
                     // for a guard.
                     if (_query_code)
-                        return operand_code("(zelph/path (zelph/fact " + from + " \"" + string::escape_atom(base) + "\" " + to + ") \"" + mode + "\")");
+                        return operand_code("(zelph/path (zelph/fact " + from + " " + base + " " + to + ") \"" + mode + "\")");
 
                     // Bound once each: a variable token resolves to a FRESH
                     // variable node per evaluation, so naming the ends twice
                     // would give the guard and the pattern different variables.
                     const std::string head = "(let [$pfrom " + from + " $pto " + to + "]";
-                    const std::string body = " (do (zelph/path-guard $pfrom $pto) (zelph/path (zelph/fact $pfrom \"";
-                    return operand_code(head + body + string::escape_atom(base) + "\" $pto) \"" + mode + "\")))");
+                    const std::string body = " (do (zelph/path-guard $pfrom $pto) (zelph/path (zelph/fact $pfrom ";
+                    return operand_code(head + body + base + " $pto) \"" + mode + "\")))");
                 }
 
-                std::string call = "(zelph/fact " + transform_arg(args[0]) + " \"" + string::escape_atom(base) + "\"";
+                std::string call = "(zelph/fact " + transform_arg(args[0]) + " " + base;
                 for (size_t i = 2; i < args.size(); ++i)
                     call += " " + transform_arg(args[i]);
                 call += ")";
@@ -2149,6 +2235,7 @@ namespace zelph
                 focused_index = (int)i;
                 // Recursively transform the actual value inside the focus tag
                 // [:focused val] -> data[1] is val
+
                 arg_codes.push_back(focused_code.empty() ? transform_arg(data[1]) : focused_code);
             }
             else
@@ -2441,16 +2528,21 @@ namespace zelph
             if (split_path_marker(pred, base, mode))
                 return operand_code("(let [$sf " + transform_arg(data[2]) + "] "
                                     + (_query_code ? "" : "(do (zelph/path-guard $sf $sf) ")
-                                    + "(zelph/path (zelph/fact $sf \"" + string::escape_atom(base) + "\" $sf) \"" + mode + "\")"
+                                    + "(zelph/path (zelph/fact $sf " + name_code(base) + " $sf) \"" + mode + "\")"
                                     + (_query_code ? ")" : "))"));
 
             // A blank token in predicate position functions as the blank
             // node it is in all other contexts, which fact() then refuses
             // as a predicate. Read as a name, ":_:b0 x" built a predicate
             // named "_:b0".
-            const std::string pred_code = string::is_blank_token(pred) ? blank_code(pred)
-                                        : string::is_var(pred)         ? "'" + pred
-                                                                       : "\"" + string::replace_all_copy(pred, "\"", "\\\"") + "\"";
+            //
+            // A predicate whose prefix is in force is the IRI it is in every
+            // other position as well.
+            const std::optional<std::string> pred_iri  = string::is_blank_token(pred) || string::is_var(pred) ? std::nullopt : _n->expand_prefixed_name(pred);
+            const std::string                pred_code = string::is_blank_token(pred) ? blank_code(pred)
+                                                       : string::is_var(pred)         ? "'" + pred
+                                                       : pred_iri                     ? iri_code(*pred_iri)
+                                                                                      : "\"" + string::replace_all_copy(pred, "\"", "\\\"") + "\"";
 
             return "(let [$sf " + transform_arg(data[2]) + "] (zelph/fact $sf " + pred_code + " $sf))";
         }
@@ -2493,6 +2585,17 @@ namespace zelph
         {
             return blank_code(val_str);
         }
+        else if (type == "iri")
+        {
+            // [:iri text] or, with a path marker, [:iri text marker]. The
+            // marker is read where a statement takes its predicate apart
+            // (path_predicate), and an IRI that carries one arrives at
+            // this point in any other position, where the marker says
+            // nothing.
+            if (len > 2)
+                throw std::runtime_error("\"<" + val_str + ">" + token_text(data[2]) + "\" carries a path marker, and a path marker follows the predicate of a statement only.");
+            return iri_code(string::read_iri_reference(val_str));
+        }
         else if (type == "atom")
         {
             // Atoms are strings in Janet -- but the capture is zelph TEXT,
@@ -2500,9 +2603,16 @@ namespace zelph
             // Janet's escape set: a node written `a\b` came out named
             // `a<backspace>`. Decode zelph's own two escapes here, then
             // re-encode for Janet, which spells those same two the same way.
+            //
+            // A bare name, whose part before the first colon is a prefix in
+            // force, is the IRI that the prefix expands it into. Within
+            // quotes, the same text is a name, as every text enclosed in
+            // quotes is.
             std::string name = val_str;
             if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
                 name = string::unescape_atom(name.substr(1, name.size() - 2));
+            else
+                return name_code(name);
 
             return "\"" + string::escape_atom(name) + "\"";
         }
@@ -2527,6 +2637,66 @@ namespace zelph
         // unaware of. Written as `nil`, it made the statement surrounding
         // it evaluate to nothing, without a single word.
         throw std::runtime_error("The parser read a term of the kind \"" + type + "\", for which no code is generated: \"" + val_str + "\".");
+    }
+
+    // The message for a statement that is too short names its tokens
+    // exactly as they were typed and might suggest a form built from them.
+    // A token that no statement accepts is therefore refused first, with
+    // the message a complete statement gets for it: a bare name whose
+    // prefix is in force and whose rest is not a local name, and an IRI
+    // that carries a path marker in a position other than the predicate's.
+    // A malformed blank token and a malformed IRI are refused in the same
+    // way by refuse_short_statement itself, which needs no engine to tell
+    // them.
+    void ScriptEngine::Impl::refuse_malformed_terms(const std::vector<Janet>& args) const
+    {
+        const auto walk = [this](const auto& self, Janet node, const bool predicate) -> void
+        {
+            const Janet* data;
+            int32_t      len;
+            if (!janet_indexed_view(node, &data, &len) || len < 2 || !janet_checktype(data[0], JANET_KEYWORD)) return;
+
+            const std::string type = reinterpret_cast<const char*>(janet_unwrap_keyword(data[0]));
+            if (type == "atom")
+            {
+                const std::string text = token_text(data[1]);
+                if (!text.empty() && text.front() != '"' && _n->may_be_prefixed_name(text)) (void)_n->expand_prefixed_name(text);
+                return;
+            }
+            if (type == "iri")
+            {
+                if (len > 2 && !predicate)
+                    throw std::runtime_error("\"<" + token_text(data[1]) + ">" + token_text(data[2]) + "\" carries a path marker, and a path marker follows the predicate of a statement only.");
+                return;
+            }
+            if (type == "var" || type == "blank" || type == "number" || type == "unquote" || type == "list-compact") return;
+
+            for (int32_t i = 1; i < len; ++i)
+                self(self, data[i], false);
+        };
+
+        for (std::size_t i = 0; i < args.size(); ++i)
+            walk(walk, args[i], i == 1);
+    }
+
+    // The code of an IRI: a reference that the function taking the term
+    // resolves to the node of the IRI at the point where it resolves a name
+    // (Impl::iri_reference).
+    std::string ScriptEngine::Impl::iri_code(const std::string& iri)
+    {
+        return "(zelph/iri-ref \"" + string::escape_atom(iri) + "\")";
+    }
+
+    // The code of a bare name: the IRI it stands for when its prefix is in
+    // force, and otherwise the name as a string, which is precisely what it
+    // was before prefixes existed. Zelph::may_be_prefixed_name tests the
+    // first character before anything else, thus a name lacking such a
+    // prefix incurs the cost of that test alone.
+    std::string ScriptEngine::Impl::name_code(const std::string& bare) const
+    {
+        if (_n->may_be_prefixed_name(bare))
+            if (const std::optional<std::string> iri = _n->expand_prefixed_name(bare)) return iri_code(*iri);
+        return "\"" + string::escape_atom(bare) + "\"";
     }
 
     // The call a blank token becomes. A label is the blank node associated

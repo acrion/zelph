@@ -251,6 +251,49 @@ impl Engine {
         Ok(Node(node))
     }
 
+    /// The node of an IRI, created when the graph does not yet hold it.
+    ///
+    /// The specific node in question is determined by the namespace table of
+    /// the engine. When one of its rows applies to the IRI, it is the node
+    /// that row names in its language: with the rows registered by the
+    /// module `rdf`, `http://www.wikidata.org/entity/Q42` is the node named
+    /// `Q42` in `wikidata`. Every other IRI is the node named by the full
+    /// IRI in the language `<iri>`. An IRI never is a core node, and an IRI
+    /// from the namespace `https://zelph.org/ns#`, which belongs to the
+    /// engine, is either a name within the engine's vocabulary or is
+    /// refused.
+    ///
+    /// `iri` denotes the absolute IRI, excluding angle brackets; a text that
+    /// is none is refused.
+    pub fn iri(&self, iri: &str) -> Result<Node> {
+        let iri = cstring(iri)?;
+        let mut node: zelph_sys::zelph_node = 0;
+
+        check(unsafe { zelph_sys::zelph_iri(self.raw, iri.as_ptr(), &mut node) })?;
+
+        Ok(Node(node))
+    }
+
+    /// The canonical IRI of a node, or `None` if the node lacks one: its
+    /// name in the language `<iri>`, or the namespace from a row of the
+    /// namespace table followed by the rest of its name in the language of
+    /// that row. [`iri`](Engine::iri) gives the node again for it. When
+    /// multiple IRIs name the node, the answer is the one that comes first
+    /// in the order of its bytes.
+    pub fn iri_of(&self, node: Node) -> Result<Option<String>> {
+        let mut text: *mut c_char = ptr::null_mut();
+
+        check(unsafe { zelph_sys::zelph_iri_of(self.raw, node.0, &mut text) })?;
+
+        if text.is_null() {
+            return Ok(None);
+        }
+
+        let iri = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        unsafe { zelph_sys::zelph_string_free(text) };
+        Ok(Some(iri))
+    }
+
     /// The kind of node that `node` is. The answer is read from the id
     /// alone, so the node need not be present in the graph.
     pub fn kind(&self, node: Node) -> Result<Kind> {

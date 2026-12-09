@@ -26,6 +26,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "script/script_engine_impl.hpp"
 
 #include "network/reasoning.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 
@@ -664,6 +665,11 @@ void ScriptEngine::set_document_identity(DocumentIdentity identity)
     _pImpl->_document_identity = std::move(identity);
 }
 
+void ScriptEngine::set_prefix_declarer(PrefixDeclarer declarer)
+{
+    _pImpl->_prefix_declarer = std::move(declarer);
+}
+
 bool ScriptEngine::has_keyword(const std::string& keyword) const
 {
     // Block keywords only: inline keywords are detected inside statements
@@ -829,9 +835,46 @@ static bool looks_complete(const std::string& code, bool& balanced)
     bool        in_top_token    = false;
     std::size_t second_token_at = std::string::npos; // the first byte of the second top-level token
 
+    // An IRI is a single stretch of its token, irrespective of what it
+    // holds: a parenthesis or a quotation mark within it opens nothing. The
+    // scan below thus reads a copy where the inside of every IRI is
+    // substituted with a plain letter. Only a text that holds a "<" can
+    // hold an IRI, hence every other text is scanned as it stands and
+    // incurs no cost for this. A "<" inside a quoted name begins no IRI.
+    std::string masked;
+    if (code.find('<') != std::string::npos)
+    {
+        bool quoted = false;
+        for (std::size_t at = 0; at < code.size(); ++at)
+        {
+            const char c = code[at];
+            if (quoted)
+            {
+                if (c == '\\')
+                    ++at;
+                else if (c == '"')
+                    quoted = false;
+                continue;
+            }
+            if (c == '"')
+            {
+                quoted = true;
+                continue;
+            }
+            if (c != '<') continue;
+
+            const std::size_t span = string::iri_span_length(code, at);
+            if (span == 0) continue;
+            if (masked.empty()) masked = code;
+            masked.replace(at + 1, span - 2, span - 2, 'i');
+            at += span - 1;
+        }
+    }
+    const std::string& scanned = masked.empty() ? code : masked;
+
     for (std::size_t i = 0; i < code.size(); ++i)
     {
-        const char c = code[i];
+        const char c = scanned[i];
 
         if (escape)
         {
@@ -917,6 +960,21 @@ static bool looks_complete(const std::string& code, bool& balanced)
     const auto starts_negation = [&code](const std::size_t at)
     { return at < code.size() && code.compare(at, 2, "¬") == 0; };
 
+    // Is the token starting at `at` an IRI and nothing beyond a path
+    // marker following it? Such a token marks the beginning of a statement
+    // and awaits the remainder, much like a name does, whereas every other
+    // token beginning with "<" constitutes a list, which is complete by
+    // itself.
+    const auto is_iri_token = [&code](const std::size_t at)
+    {
+        const std::size_t span = string::iri_span_length(code, at);
+        if (span == 0) return false;
+
+        std::size_t end = at + span;
+        if (code.compare(end, 3, "\xE2\x81\xBA") == 0 || code.compare(end, 3, "\xE2\x88\x97") == 0) end += 3;
+        return end == code.size() || code[end] == ' ' || code[end] == '\t' || code[end] == '\n' || code[end] == '\r';
+    };
+
     // Result-query prefix "? <statement>": '?' counts as the first
     // top-level token; the remainder must itself look complete -- a full
     // triple ("? S P O"), a self-fact with operand ("? :testprime &53"),
@@ -947,7 +1005,7 @@ static bool looks_complete(const std::string& code, bool& balanced)
         if (top_tokens == 3 && second_token_first == ':') return true;
         if (top_tokens == 2
             && (second_token_first == '(' || second_token_first == '$'
-                || second_token_first == '{' || second_token_first == '<'
+                || second_token_first == '{' || (second_token_first == '<' && !is_iri_token(second_token_at))
                 || starts_negation(second_token_at)))
             return true;
         return false;
@@ -963,7 +1021,7 @@ static bool looks_complete(const std::string& code, bool& balanced)
             // ($( ... )) as a complete statement -- the calculator
             // idiom. The symbol "¬" initiates a standalone complete
             // statement.
-            if (top_tokens == 1 && (c == '{' || c == '<' || c == '*' || starts_negation(first_char_idx) || c == '$'))
+            if (top_tokens == 1 && (c == '{' || (c == '<' && !is_iri_token(first_char_idx)) || c == '*' || starts_negation(first_char_idx) || c == '$'))
             {
                 return true;
             }

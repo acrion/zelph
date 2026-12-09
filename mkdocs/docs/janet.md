@@ -138,6 +138,8 @@ The returned value is a `zelph/node` abstract type — an opaque handle to the i
 
 **When to use `zelph/resolve`:** Whenever you need to refer to a node by name from Janet code. The node is resolved in the currently active language, which matters when working with Wikidata IDs vs. human-readable names.
 
+A string always serves as a name, even when it starts with a prefix: `(zelph/resolve "rdf:type")` refers to the node named `rdf:type` in the current language, which zelph syntax writes in quotes as `"rdf:type"`. The node corresponding to an [IRI](concepts.md#iris-and-prefixes), which zelph syntax writes as `rdf:type` or `<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>`, comes from `zelph/iri`, which takes the full IRI without angle brackets.
+
 ### Facts: `zelph/fact`
 
 `zelph/fact` creates a subject–predicate–object triple in the graph and returns the relation node. It accepts three or more arguments (additional arguments serve as extra objects for the same fact: a single relation node whose objects form an unordered set):
@@ -453,13 +455,25 @@ A program can initiate threads independently using `ev/thread`, `ev/spawn-thread
 #### Graph construction (mutating)
 
 - **`(zelph/resolve name)`**  
-  Resolve (and create if needed) the node named `name` in the current language. On any thread distinct from the main thread, this operation solely performs a lookup of the name, and a name lacking an associated node is rejected in that context.
+  Resolve (and create if needed) the node named `name` in the current language. On any thread distinct from the main thread, this operation solely performs a lookup of the name, and a name lacking an associated node is rejected in that context. In the language `zelph`, a name beginning with `zelph:` that the engine does not recognize is found where a loaded network holds it, and refused otherwise, as this prefix belongs to the engine ([IRIs and Prefixes](concepts.md#iris-and-prefixes)).
 
 - **`(zelph/blank identity label)`**  
   The [blank node](concepts.md#blank-nodes) that the document of `identity` names by `label`, created if the graph does not already contain it. This is what `_:label` represents in a script, where the document is the script file or the session; a Janet program names the document itself. The identifier of the node is determined solely by the two strings and by nothing else, so the same pair always produces the same node across every engine. The label is taken as given and is not held to the form a script writes. On any thread other than the main thread, the node is only looked up, and one that the graph does not hold is rejected in that context.
 
 - **`(zelph/blank-at identity ordinal)`**  
   The blank node that the document of `identity` writes without a label, as its anonymous node number `ordinal`, counted from 0. No label gives the same node. Created and looked up as `zelph/blank` does.
+
+- **`(zelph/iri iri)`**  
+  The node corresponding to an [IRI](concepts.md#iris-and-prefixes), created if the graph does not already contain it: what `<iri>` denotes within a script. The namespace table decides which node is selected: when a row registered via `zelph/namespace` applies to the IRI, the node is the one named by the name the row forms, in the row’s language, so `(zelph/iri "http://www.wikidata.org/entity/Q42")` refers to the node `Q42` in `wikidata` after the module `rdf` is imported; otherwise, the node named by the full IRI in the language `"<iri>"`. An IRI is never a core node. `iri` is written without angle brackets, and a text that is not an absolute IRI constitutes an error, as does an IRI from the engine’s namespace `https://zelph.org/ns#` that names nothing of its vocabulary. On any thread other than the main thread, the node is only looked up, and an IRI for which the graph holds no node is rejected in that context.
+
+- **`(zelph/iri-ref iri)`**  
+  Emitted by the parser for an IRI and for a prefixed name: a value that `zelph/fact` and the other functions of a statement accept instead of a name, resolving as `zelph/iri` does at the moment of name resolution, ensuring that a statement creates its nodes in identical sequence regardless of whether the token within it is a name or an IRI. It does not create a node on its own. Not needed in Janet code authored manually, which uses `zelph/iri`. Permitted on every thread.
+
+- **`(zelph/namespace namespace language name-prefix pattern)`**  
+  Register a row in the namespace table: an IRI starting with `namespace`, where the remainder – the local name – matches `pattern` as a whole, is the node named `name-prefix` followed by the local name in `language`. Among several rows whose namespace an IRI begins with, the one with the longest namespace takes effect, regardless of registration order. `pattern` is a small regular expression over ASCII: single characters, character classes such as `[A-Za-z0-9_-]`, repetition operators `*`, `+`, and `?`, grouped expressions in parentheses, and alternation via `|` ([The Pattern of a Row](rdf-spec/iris.md#the-pattern-of-a-row)); any other input is refused, as is a namespace that is not an absolute IRI or the language `"<iri>"`. Registering the same row again has no effect, and a different row for the same namespace replaces the prior one, unless nodes in the network were already mapped via that row: in that case, the row in force remains unchanged, and a notification is issued once. A row is refused with an error, before its insertion into the table, if the network holds a node whose IRI the table with that row would map to a different name from the one the node already carries: either a node named in `"<iri>"` within `namespace`, or a node named in the language of a recorded row that has a shorter namespace, whose IRI falls under `namespace`. This applies even when the row would supersede an unused one, and the error names the first such node and the total count; hence, a script must register a row before the first IRI of its namespace. The engine’s built-in row for `https://zelph.org/ns#` cannot be altered, and no row is registered for any namespace nested within it. Creates no node. Main thread only.
+
+- **`(zelph/prefix prefix iri)`**  
+  Declare a prefix, just as the `.prefix` command does: `(zelph/prefix "ex" "http://example.org/")` causes `ex:alice` to represent the IRI `<http://example.org/alice>`. The prefix is given without its colon and the IRI without angle brackets. The declaration remains in effect from this point to the end of the script file being read, and for the rest of the session when no file is active; declarations within a module do not extend to the script that imports it. The prefixes `rdf`, `rdfs`, `xsd` and `zelph` are predeclared and cannot be declared for any other IRI. Main thread only.
 
 - **`(zelph/var &opt name)`**  
   Create a **fresh** variable node and return it. Every call yields a new variable, whatever it is named — the name is display only, and is what makes the binding readable as `(get r 'name)`; an unnamed variable still matches but contributes no column. Use it when the conditions of one pattern are built in separate blocks, where a variable *symbol* would mean a different variable each time: see [The Scope of a Variable Symbol](#the-scope-of-a-variable-symbol-one-block). Main thread only.
@@ -574,6 +588,9 @@ zelph-> %(each r (zelph/rules) (zelph/out (string/format "%q" r)))
 
 - **`(zelph/node-kind node)`**  
   The kind of a node as a keyword, derived solely from its id: `:named` for a node that takes its id from the node counter (a named node, a core node, a collection written as data), `:blank` for a blank node, `:fact` for a node whose id is the hash of its parts (a statement, a set constant), `:variable` for a variable, and `:set-pattern`, `:recipe`, or `:template` for the three kinds of rule text. `nil` for a value that is not a node. Permitted on every thread.
+
+- **`(zelph/iri-of node)`**  
+  The canonical IRI of a node expressed as a string, without enclosing angle brackets, or `nil` if the node possesses none: its name in the language `"<iri>"`, or the namespace from a row of the namespace table combined with the rest of the name in the language of that row. `(zelph/iri (zelph/iri-of node))` returns the original node. When multiple IRIs refer to the same node, as two rows of the module `rdf` both name `P31`, the answer is the one that comes first in byte order, `"http://www.wikidata.org/entity/P31"`. A blank node, a fact, and a core node each have none. `node` is a node, an identifier, or a name, and is never created. Permitted on every thread.
 
 - **`(zelph/lookup name &opt lang)`**  
   The node that already carries `name` in `lang` (default: the current language), or `nil`. In contrast to `zelph/resolve`, it never creates a new node, which makes it the way to ask whether a term refers to an entity. A variable that carries the name for display is not its node, and a core spelling like `"~"` gives the core node across all languages. Permitted on every thread.
@@ -1083,7 +1100,7 @@ This is equivalent to writing `Berlin "is capital of" Germany`, but the subject 
 The unquoted variable name is emitted directly into the generated Janet code. At runtime, zelph's argument resolver handles the value based on its Janet type:
 
 - **`zelph/node`** — used directly as a graph node (language-independent, unambiguous).
-- **String** — resolved as a node name in the current language (identical to writing the name in zelph syntax).
+- **String** — resolved as a node name in the current language (identical to writing the name in zelph syntax, enclosed in quotes when the name begins with a prefix in force: the string `"rdf:type"` refers to the same name that zelph syntax writes as `"rdf:type"`, whereas the bare token `rdf:type` denotes the IRI).
 
 This means you can use either form depending on your needs:
 
@@ -1365,7 +1382,7 @@ An optional second argument specifies the language:
 %(zelph/name some-node "wikidata") # Wikidata ID
 ```
 
-If no name exists in the requested language, `zelph/name` falls back through English, zelph, and other available languages before returning `nil`. This behaviour is right for showing a node but inappropriate for determining if a language names it. Appending `:strict` asks the second question: the answer is the node’s name precisely in that language, or `nil`.
+If no name exists in the requested language, `zelph/name` falls back through English, zelph, and other available languages, with the language `"<iri>"` for names that are IRIs serving as the final fallback, before returning `nil`. This behaviour is right for showing a node but inappropriate for determining if a language names it. Appending `:strict` asks the second question: the answer is the node’s name precisely in that language, or `nil`.
 
 #### Looking Names Up: `zelph/lookup` and `zelph/lang`
 
@@ -1716,6 +1733,9 @@ Error in line "kw John is": refused
 | `Berlin`                        | `(zelph/resolve "Berlin" "en")`                     | Resolve a name to a node, with an optional language argument                |
 | `X`, `_Var`                     | `'X`, `'_Var`                                       | Variable (single uppercase letter or `_`-prefixed)                          |
 | `_:b0`                          | `(zelph/blank identity "b0")`                       | Blank node of a document (`_:` begins one and no variable)                  |
+| `<http://example.org/a>`        | `(zelph/iri "http://example.org/a")`                | An IRI node, via the namespace table; the parser writes `(zelph/iri-ref "…")`, resolved at the point where a name would be |
+| `ex:a`                          | `(zelph/iri "http://example.org/a")`                | Prefixed name: the IRI that the prefix in force represents, concatenated with the local name |
+| `.prefix ex: <http://example.org/>` | `(zelph/prefix "ex" "http://example.org/")`     | Declare a prefix applicable to the rest of the file, or to the session when at the prompt |
 | `sun is yellow`                 | `(zelph/fact "sun" "is" "yellow")`                  | Create a fact (triple)                                                      |
 | `(sun is yellow)`               | `(zelph/fact "sun" "is" "yellow")`                  | Nested fact (returns relation node)                                         |
 | `{ red green blue }`            | `(zelph/set "red" "green" "blue")`                  | Set constant — identified by its members, cannot be extended                |

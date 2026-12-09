@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "concurrency/thread_count.hpp"
 #include "fact_structure.hpp"
 #include "reasoning.hpp"
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 #include "zelph_impl.hpp"
@@ -176,6 +177,7 @@ Zelph::Zelph(const io::OutputHandler& output)
 {
     _pImpl->_core_names = &_core_names_by_node;
     _pImpl->publish_lang(_lang);
+    _pImpl->reset_namespaces();
 
     fact(core.IsA, core.IsA, {core.RelationTypeCategory});
     fact(core.Unequal, core.IsA, {core.RelationTypeCategory});
@@ -201,6 +203,13 @@ Node Zelph::var() const
 
 void Zelph::set_lang(const std::string& lang)
 {
+    // A name in the IRI language is an IRI, which the namespace table maps
+    // to its node, whereas a token in the session language is looked up as
+    // a name: under that language, the same IRI would name two distinct
+    // nodes.
+    if (lang == string::iri_language)
+        throw std::runtime_error("\"" + lang + "\" cannot be the session language: it names a node by its full IRI, and an IRI is written between angle brackets in every language.");
+
     if (lang != _lang)
     {
         _lang = lang;
@@ -228,6 +237,14 @@ void Zelph::check_node_name(const std::string& name)
 Node Zelph::node(const std::string& name, std::string lang)
 {
     if (lang.empty()) lang = _lang;
+    if (lang == string::iri_language) check_iri_name(name, 0);
+    return node_of_name(name, lang);
+}
+
+// node() behind the test of the language: iri() has already determined
+// where the namespace table maps its IRI.
+Node Zelph::node_of_name(const std::string& name, const std::string& lang)
+{
     check_node_name(name);
 
     // This function answers "the ATOM of this name", and creates it when it
@@ -246,6 +263,10 @@ Node Zelph::node(const std::string& name, std::string lang)
     // 1. Fast path: perform a lookup via get_node, under a shared lock,
     //    restricted to atoms only
     if (const Node existing = get_node(name, lang, true)) return existing;
+
+    // A name under the prefix that the engine reserves for its vocabulary
+    // is found where a loaded network holds it, and is never created.
+    refuse_reserved_name(0, name, lang);
 
     // 2. Slow path: exclusive lock for creation (double-checked)
     std::unique_lock lock_node(_pImpl->_mtx_node_of_name);

@@ -1,6 +1,6 @@
 # Writing and Displaying Terms
 
-An RDF term needs to be writable in a zelph script and must be printed in a form that reads back as the identical node. This page specifies both: the forms a script uses for literals, IRIs, and blank nodes, the meaning these forms mean today and therefore what changes, how each type of node is displayed, the two number constants included with the mapping, and the `turtle` block for whole documents. Of this page, the two forms of a blank node are implemented, in a script, on display, and in the export of derivations; all other elements are specified but not yet implemented. A sentence about the present engine says "today", and a transcript outside a box is a genuine execution of the present engine.
+An RDF term needs to be writable in a zelph script and must be printed in a form that reads back as the identical node. This page specifies both: the forms a script uses for literals, IRIs, and blank nodes, the meaning these forms mean today and therefore what changes, how each type of node is displayed, the two number constants included with the mapping, and the `turtle` block for whole documents. Of this page, the two forms of a blank node are implemented, in a script, on display, and in the export of derivations, as are IRIs: the form enclosed in angle brackets, the predeclared prefixes and `.prefix`, and the display of IRIs, also within lists and statements; all other elements are specified but not yet implemented. A sentence about the present engine says "today", and a transcript outside a box is a genuine execution of the present engine.
 
 ## The Forms at a Glance
 
@@ -11,8 +11,8 @@ The forms of literals, IRIs, and blank-node labels are taken from Turtle: each i
 | literal with a datatype | `"1952-03-11"^^xsd:date` | a syntax error within a statement, two elements in a set or a spaced list |
 | string with a language tag | `"Berlin"@de` | the same |
 | plain string | `"Berlin"^^xsd:string` | a syntax error; a quoted `"Berlin"` alone is a name, and continues to be one |
-| IRI | `<http://example.org/alice>` | a list of the characters enclosed within the brackets |
-| IRI through a prefix | `rdfs:label`, and `ex:alice` after `.prefix ex: …` | a name |
+| IRI | `<http://example.org/alice>` | an IRI node: this form is implemented |
+| IRI through a prefix | `rdfs:label`, and `ex:alice` after `.prefix ex: …` | an IRI node: this form is implemented |
 | blank node | `_:b0`; on display `_:@` and sixteen hexadecimal digits | a blank node: this form is implemented |
 | list | `<a b c>` | unchanged |
 | negative and decimal number | `&-5`, `&13.05` | errors |
@@ -62,34 +62,36 @@ The set holds two members: the name `v` and the name `@en`.
 
 An IRI is written within angle brackets, in the manner of Turtle. The brackets mean an IRI when the text enclosed within them contains no blank and begins with a scheme followed by a colon, a scheme being a letter and then any number of letters, digits, `+`, `-`, or `.`, as specified in RFC 3986:
 
-!!! example "Specified – not yet implemented"
-
-    ```
-    <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://example.org/bob>
-    ```
+```
+zelph> <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://example.org/bob>
+zelph> X <http://xmlns.com/foaf/0.1/knows> Y
+Answer: <http://example.org/alice> <http://xmlns.com/foaf/0.1/knows> <http://example.org/bob>
+```
 
 - Such a text must be a valid absolute IRI according to the grammar of Turtle’s `IRIREF`, supporting only the `\u` and `\U` escapes; otherwise, the line is a syntax error. There is no relative IRI in a script line and no base.
 - **Everything else within angle brackets keeps its meaning.** `<a b c>` containing blanks is a node list. `<foo>` lacking a scheme remains the compact character list it is today, as does `<"v"@en>`.
-- `<wd:Q42>` is the IRI with the scheme `wd`, as Turtle reads it. It is not the item: the item is `Q42` under `.lang wikidata`, `<http://www.wikidata.org/entity/Q42>`, or `wd:Q42` following a prefix declaration.
+- `<wd:Q42>` is the IRI with the scheme `wd`, as Turtle reads it. It is not the item: the item is `Q42` under `.lang wikidata`; with the rows of the module `rdf` it is also `<http://www.wikidata.org/entity/Q42>`, or `wd:Q42` after a prefix declaration.
 - A transitive path marker may appear after an IRI just as it may follow a name: `X <http://example.org/partOf>⁺ Y` and `X wdt:P279∗ Y`.
 
-Today each such text is a list composed of its characters, stored in reversed sequence and printed in the order that was originally stored:
+This form is implemented, and so is the error: a text that begins like an IRI but is none is named in the message and never read as a list of its characters:
 
 ```
-zelph> x p <http://example.org/a>
-x p <a / g r o "." e l p m a x e / / ":" p t t h>
-zelph> x p X
-Answer: x p <a / g r o "." e l p m a x e / / ":" p t t h>
+zelph> x p <http://example.org/a{b}>
+Error in line "x p <http://example.org/a{b}>": "<http://example.org/a{b}>" is not an
+IRI: "{" cannot stand in an IRI. Between angle brackets, a text without a blank
+that begins with a scheme and a colon is an IRI, as in "<http://example.org/a>".
 ```
 
 ### Prefixes
 
 A prefixed name like `ex:alice` is an IRI solely when its prefix is recognized. In all other cases, it remains what it is today, a name that happens to contain a colon: `wd:Q42`, `p:P2738`, and `wikibase:rank` typed under `.lang wikidata` continue to keep naming the nodes they name now.
 
-- **Four prefixes are predeclared** in every script and every session: `rdf:`, `rdfs:` and `xsd:` with the IRIs assigned by the W3C, and `zelph:` for the engine’s vocabulary ([The Rows](iris.md#the-rows)). Thus, `rdfs:label` and `zelph:lang` refer to the same node regardless of the session language. This corrects a flaw in today’s engine: the comparison `zelph:lt` is identified by its node, which is named in the language `zelph`, and a rule that spells it under `.lang en` generates a distinct English name and silently never fires.
+- **Four prefixes are predeclared** in every script and every session: `rdf:`, `rdfs:` and `xsd:` with the IRIs assigned by the W3C, and `zelph:` for the engine’s vocabulary ([The Rows](iris.md#the-rows)). Thus, `rdfs:label` and `zelph:lang` refer to the same node regardless of the session language, and a rule that spells the comparison `zelph:lt` under `.lang en` reaches the engine’s node, which is named in the language `zelph`, instead of producing a distinct English name that would cause the rule to silently fail to fire.
 - **A script establishes additional prefixes** using `.prefix ex: <http://example.org/>`, or `(zelph/prefix "ex" "http://example.org/")` in Janet. A declaration remains in effect from its line to the end of the file it appears in; at the prompt it remains in effect for the session. Declarations within a module do not extend to the script that imports the module.
 - **The empty prefix** may be declared, yet a token starting with a colon stays the [self-fact prefix](../concepts.md#the-self-fact-prefix) of zelph. The empty prefix therefore only applies after `^^`.
 - A prefixed name is first expanded into its IRI, and then mapped like any IRI, via the [namespace table](iris.md#the-namespace-table).
+
+The predeclared prefixes, `.prefix`, `zelph/prefix`, and the mapping of a prefixed name are implemented. The empty prefix is not: today `.prefix` refuses to declare it. Of the names of the engine under `zelph:`, only the six comparisons are present today, so `zelph:lang` is refused just like every name the engine does not recognize ([The Rows](iris.md#the-rows)).
 
 An engine-answered condition checks the kind of the input it receives. `L zelph:lang "de"` names the node called de, which is not a literal, whereas `L zelph:lang "de"^^xsd:string` was meant; such a rule is refused when it is written, accompanied by a suggestion toward the form that was probably meant ([Querying Terms](querying.md#conditions-the-engine-answers)).
 
@@ -120,6 +122,16 @@ A list is written as today, `<a b c>` with spaces separating its elements, and e
 
 This is the form of an RDF collection after it has become a list ([Collections and Lists](collections.md)).
 
+Of this list, the IRI and the blank node are implemented, and the list prints with a space within its brackets, enabling it to be read back:
+
+```
+zelph> .identity http://example.org/recipes
+zelph> recipe ingredients < <http://example.org/flour> _:b0 >
+recipe ingredients < <http://example.org/flour> _:@04b934802c81001a >
+zelph> recipe ingredients L
+Answer: recipe ingredients < <http://example.org/flour> _:@04b934802c81001a >
+```
+
 ## Number Constants
 
 Two forms of the `&` constant are provided with the mapping, since the numbers that literals expand to include negative and fractional ones, and a rule must be able to name them:
@@ -147,15 +159,16 @@ The new forms take spellings that zelph accepts today. Each alteration, and the 
 |---|---|---|
 | `{"v"@en}`, `@{"v"@en}`, `< "v"@en >` | two members or elements: `v` and `@en` | a single literal |
 | `{"1"^^xsd:integer}` | two members: `1` and `^^xsd:integer` | a single literal |
-| `<http://example.org/a>` | a compact character list | an IRI |
+| `<http://example.org/a>` | an IRI, as this form is implemented | an IRI |
 | `_:b0` | a blank node, as this form is implemented | a blank node |
-| `rdf:…`, `rdfs:…`, `xsd:…`, `zelph:…` when interpreted under a session language other than `zelph` | a name in the session language | the IRI node or the engine’s node |
+| `rdf:…`, `rdfs:…`, `xsd:…`, `zelph:…` when interpreted under a session language other than `zelph` | the IRI node or the engine’s node, as this form is implemented; a name under `zelph:` that the engine does not know is an error | the IRI node or the engine’s node; a name under `zelph:` that the engine does not know is an error |
+| `zelph:…` other than a name the engine knows, typed under `.lang zelph` | an error, as the prefix reservation is implemented | an error |
 | `&-5`, `&13.05` | errors | numbers |
 | `&1\x30` | read as `&10`, via an escape from the host language | an error |
 
 In a statement, within a parenthesized group, and inside a rule, literal forms are syntax errors today, so no alteration in meaning occurs in those contexts. With a blank preceding the tag, `y city "Berlin" @de` persists as the statement with two objects it is today; the glued form is the literal.
 
-No script is known that any of this breaks. On 23 November 2026 the tests, the documentation, and the standard library of the repository were searched for the changed spellings: none occurs outside SPARQL queries, which are read by the SPARQL front end and never arrive at the grammar of zelph. A check of the same kind on 4 November 2026 ran an extended grammar over every statement text of the repository and found the syntax tree of each one unchanged. Therefore, no exception is specified for any particular case, and the two languages are not separated by a mode.
+No script is known that any of this breaks. On 23 November 2026 the tests, the documentation, and the standard library of the repository were searched for the changed spellings: none occurs outside SPARQL queries, which are read by the SPARQL front end and never arrive at the grammar of zelph. On 6 December 2026, the same sources were searched for names under `zelph:` other than the six comparisons: none appears beyond the tests of the refusal itself and this specification, whose transcripts write the plain predicate `has-interval` manually, where an expander will write `zelph:interval`. A check of the same kind on 4 November 2026 ran an extended grammar over every statement text of the repository and found the syntax tree of each one unchanged. Therefore, no exception is specified for any particular case, and the two languages are not separated by a mode.
 
 ## Turtle Constructs That Keep Their zelph Meaning
 
@@ -191,9 +204,9 @@ Each node that the mapping brings into existence is printed in the form a script
 - **Escapes.** Within the quotation marks of a printed literal, `\\`, `\"`, `\n`, `\r`, and `\t` appear as these escape sequences, and every other control character, including U+0000, as `\u` followed by four digits. The two guillemets `«` and `»`, which the engine internally employs to mark names in its output, are written as `\u00AB` and `\u00BB`.
 - **Class before name.** A value node and a blank node are identified by their id class before any other consideration. Therefore, they never print as `??`, as an unnamed node does today, nor as the class they are an instance of, which is the manner in which today’s display shows an unnamed subject in a `~` statement. For a blank node this is implemented.
 - **In every language.** The forms remain independent of the session language: a node named solely in the IRI language is rendered as `<IRI>` under `.lang en` just as it is under any other.
-- **Lists whose elements begin with `<`.** A list is rendered with a space inside its brackets whenever the initial element begins with `<` or the final element ends with `>`, ensuring that `< <http://example.org/a> x >` reads back; an element that would otherwise print as one of `<`, `>`, `<=`, `>=`, or `<=>` is enclosed in quotes. Today, a list composed of two one-element lists is output as `<<a> <b>>`, which is a syntax error if re-typed.
-- **Statements with themselves as an object.** A statement where the subject is its object is today displayed using the self-fact prefix, `:p o` for `o p o`. When the predicate is a node that prints as `<IRI>` or with a prefix, the statement is printed in full.
-- **A lone term waits.** A line that holds only a literal, an IRI, or a blank node serves as the start of a statement and awaits the remainder, just as a line consisting solely of a name does today. A line that holds only a blank node does so already.
+- **Lists whose elements begin with `<`.** A list is rendered with a space inside its brackets whenever the first element begins with `<`, the final element ends with `>`, or the first element holds a `>` before its first blank, as the quoted name `">"` does. This ensures that `< <http://example.org/a> x >` reads back correctly, and prevents the text up to such a `>` from being read back as a compact list of characters; an element that would otherwise print as one of `<`, `>`, `<=`, `>=`, or `<=>` is enclosed in quotes. This is implemented.
+- **Statements with themselves as an object.** A statement where the subject is its object is today displayed using the self-fact prefix, `:p o` for `o p o`. When the predicate is a node that prints as `<IRI>` or with a prefix, the statement is printed in full; this is implemented.
+- **A lone term waits.** A line that holds only a literal, an IRI, or a blank node serves as the start of a statement and awaits the remainder, just as a line consisting solely of a name does today. A line that holds only an IRI or a blank node already does so.
 - **Exports.** `.run-export` writes a value node as an object of its own, `{"literal": {"lexical": …, "datatype": …, "lang": …}}`. It also outputs a blank node as a standalone object, `{"blank":"068feb5243a0018d"}` using the sixteen digits of its identifier, regardless of any names associated with the node; this behaviour is implemented.
 
 ### Registered Displays

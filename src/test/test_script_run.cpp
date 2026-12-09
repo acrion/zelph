@@ -3226,6 +3226,48 @@ TEST_CASE("zelph/blank: a Janet thread looks a blank node up, and creating one i
         CHECK(node_count(collector, interactive) == before); });
 }
 
+// Creating the node for an IRI writes the graph, just as creating the node
+// for a name does, and registering a row in the namespace table or
+// declaring a prefix changes the engine. On a Janet thread, zelph/iri
+// therefore answers the node of an IRI that the graph already holds and
+// refuses to create a new one, much like zelph/resolve does for a name,
+// while zelph/namespace and zelph/prefix are refused as they are accessible
+// only from the main thread. A row a thread registered would change how the
+// IRIs within its namespace are mapped while the main thread maps them, and
+// a prefix a thread declared would be placed in whichever document the main
+// thread is currently reading at that moment.
+TEST_CASE("zelph/iri: a Janet thread looks the node of an IRI up, and zelph/namespace and zelph/prefix are refused")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process("x p <http://example.org/known>");
+        const std::size_t before = node_count(collector, interactive);
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/iri-of (zelph/iri "http://example.org/known")))js"));
+        CHECK(any_output_contains(collector, "returned: http://example.org/known"));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/iri "http://example.org/unheard-of"))js"));
+        CHECK(any_output_contains(collector, "refused: zelph/iri: <http://example.org/unheard-of> has no node, and creating one is main thread only."));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/namespace "http://example.org/people/" "en" "person:" "[a-z]+"))js"));
+        CHECK(any_output_contains(collector, "refused: zelph/namespace: main thread only"));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/prefix "ex" "http://example.org/"))js"));
+        CHECK(any_output_contains(collector, "refused: zelph/prefix: main thread only"));
+
+        CHECK(node_count(collector, interactive) == before);
+
+        // Neither the row nor the prefix is in force for the main thread.
+        interactive.process("<http://example.org/people/alice> q ex:a");
+        CHECK(interactive.graph()->find_iri("http://example.org/people/alice") != 0);
+        CHECK(interactive.graph()->get_node("person:alice", "en") == 0);
+        CHECK(interactive.graph()->get_node("ex:a", "zelph") != 0); });
+}
+
 TEST_CASE("zelph/resolve: on a Janet thread the empty name gets the main thread's error")
 {
     // No node may hold the empty name, thus the call constitutes an error on

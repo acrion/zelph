@@ -76,10 +76,11 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
  * an associated node is rejected in that setting, with the message
  * "zelph_resolve: '<name>' has no node, and creating one is main thread
  * only". Reading the graph
- * (zelph_fact_parts, zelph_list_elements, zelph_name, zelph_sources,
- * zelph_targets, zelph_exists, zelph_node_kind) is permitted. On a different
- * thread, zelph_blank and zelph_blank_at perform only a lookup of a blank
- * node, just as zelph_resolve does for a name. A compiled net can be evaluated
+ * (zelph_fact_parts, zelph_list_elements, zelph_name, zelph_iri_of,
+ * zelph_sources, zelph_targets, zelph_exists, zelph_node_kind) is permitted.
+ * On a different thread, zelph_blank and zelph_blank_at perform only a lookup
+ * of a blank node, and zelph_iri only a lookup of the node of an IRI, just as
+ * zelph_resolve does for a name. A compiled net can be evaluated
  * concurrently from any number of threads, even while another thread trains
  * the same net -- this assurance is provided by NeuralNet itself -- and
  * zelph_nn_write_back is also permitted on any thread: it solely updates the
@@ -189,7 +190,7 @@ extern "C"
        thread. */
     ZELPH_EXPORT const char* zelph_last_error(void);
 
-    /* Release a string handed out by this API (zelph_name). Passing null is
+    /* Release a string handed out by this API (zelph_name, zelph_iri_of). Passing null is
        allowed and does nothing. */
     ZELPH_EXPORT void zelph_string_free(char* text);
 
@@ -204,8 +205,11 @@ extern "C"
 
     /* ---------------------------------------------------------------- graph */
 
-    /* Resolve a name to its node, creating the node if it does not exist.
-       `lang` may be null for the engine's current language. */
+    /* Resolve a name to its corresponding node, creating the node if it is
+       absent. `lang` can be null to indicate the engine's current language.
+       In the language `zelph`, the prefix `zelph:` belongs to the engine: a
+       name beneath it that the engine does not know is found where a loaded
+       network holds it, and is refused otherwise. */
     ZELPH_EXPORT int32_t zelph_resolve(zelph_engine* engine, const char* name, const char* lang, zelph_node* out_node);
 
     /* The kind of a node, as zelph_node_kind answers it. The kind is derived
@@ -240,6 +244,30 @@ extern "C"
        from 0. Created and looked up as zelph_blank does. No label gives the
        same node. */
     ZELPH_EXPORT int32_t zelph_blank_at(zelph_engine* engine, const char* identity, uint64_t ordinal, zelph_node* out_node);
+
+    /* The node associated with an IRI, creating it if the graph does not hold
+       it: the node to which the namespace table maps the IRI. When a row is
+       applicable (a module such as `rdf` registers the rows via
+       zelph/namespace), that is the node named by the row within its language,
+       as `http://www.wikidata.org/entity/Q42` is the node named `Q42` in
+       `wikidata`; otherwise, it is the node named by the full IRI in the
+       language `<iri>`. An IRI never is a core node, and an IRI from the
+       namespace `https://zelph.org/ns#`, which belongs to the engine, is
+       either a name within the engine's vocabulary or is refused. `iri`
+       denotes the absolute IRI without angle brackets, and a text that is
+       none is refused.
+       On a thread distinct from the engine's, the node is only looked up, and
+       an IRI without a node is refused there, just as zelph_resolve refuses a
+       name. */
+    ZELPH_EXPORT int32_t zelph_iri(zelph_engine* engine, const char* iri, zelph_node* out_node);
+
+    /* The canonical IRI of `node`, or null in *out_iri when the node has none:
+       its name in the language `<iri>`, or the namespace of a row followed by
+       the rest of the name in the row's language. zelph_iri gives the node
+       again for it. When multiple IRIs name the node, the one that comes first
+       in the order of its bytes. It only reads, thus it is permitted on every
+       thread. Free the result using zelph_string_free. */
+    ZELPH_EXPORT int32_t zelph_iri_of(zelph_engine* engine, zelph_node node, char** out_iri);
 
     /* The kind of `node`, one of the zelph_kind values. Reads the identifier
        and nothing from the graph, so it is permitted on every thread, and the

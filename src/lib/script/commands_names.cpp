@@ -26,8 +26,10 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "script/command_executor_impl.hpp"
 
 #include "network/reasoning.hpp"
+#include "string/iri.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -108,8 +110,36 @@ namespace zelph::console
         if (network::Node blank = 0; blank_argument(name_in_target_lang, new_name, blank))
             throw std::runtime_error("Command .name: '" + name_in_target_lang + "' is a blank node and not a name. A name of this spelling is written in quotes.");
 
+        // The node may also be written as an IRI, enclosed in angle
+        // brackets or prefixed with a prefix in force, and then refers to
+        // the node that the namespace table maps that IRI to. Where the
+        // branches below would create a node with that name, or assign
+        // that name to the node that holds the new one, they do so using
+        // what the table produces from the IRI: for `zelph:lt` under
+        // `.lang zelph` that is the name the token always was, and under
+        // any other language it remains the engine's node.
+        //
+        // The new name is a name in every case. With a prefix, it is the
+        // text it is; enclosed in angle brackets, it is rejected, because
+        // a node gets an IRI as its name in the language "<iri>", where
+        // the name is the IRI excluding the brackets.
+        std::optional<network::Zelph::IriName> node_iri;
+        std::string                            node_iri_text;
+        if (network::Node found = 0; iri_argument(name_in_current_lang, 1, found, &node_iri_text)) node_iri = _n->map_iri(node_iri_text);
+
+        // A message that pairs the node with a language names a node
+        // accessed via an IRI using the name and the language assigned to
+        // it by the table: the token as it was entered serves as a name
+        // for that node in no language.
+        const std::string& shown_name = node_iri ? node_iri->name : name_in_current_lang;
+        const std::string& shown_lang = node_iri ? node_iri->language : current_lang;
+        if (new_name >= _sources.size() || _sources[new_name] == name_in_target_lang)
+            if (!name_in_target_lang.empty() && name_in_target_lang.front() == '<' && string::iri_span_length(name_in_target_lang, 0) == name_in_target_lang.size())
+                throw std::runtime_error("Command .name: '" + name_in_target_lang + "' is an IRI and not a name. A node gets an IRI as its name in the language \"<iri>\", without the brackets: .name "
+                                         + name_in_current_lang + " <iri> " + name_in_target_lang.substr(1, name_in_target_lang.size() - 2));
+
         network::Node node_in_current_lang = resolve_node(name_in_current_lang, current_lang);
-        network::Node node_in_target_lang  = resolve_node(name_in_target_lang, target_lang, new_name);
+        network::Node node_in_target_lang  = resolve_node(name_in_target_lang, target_lang, new_name, true);
 
         if (current_lang == target_lang)
         {
@@ -200,17 +230,38 @@ namespace zelph::console
                 // obstructing the process of assigning a name to the
                 // vocabulary node.
                 _n->refuse_vocabulary_rename(0, name_in_target_lang, target_lang);
-                node_in_current_lang = _n->node(name_in_current_lang);
+                _n->refuse_reserved_name(0, name_in_target_lang, target_lang);
+                node_in_current_lang = node_iri ? _n->iri(node_iri_text) : _n->node(name_in_current_lang);
                 _n->set_name(node_in_current_lang, name_in_target_lang, target_lang, true);
 
                 // The newly created node has the same name as a node from a
                 // different language, a fact that the user who intended the
                 // other node must be aware of: the message alone read as
                 // though the name were free.
+                //
+                // A node written as an IRI is created under the name and in
+                // the language assigned by the namespace table, and the
+                // message names both; no other node is that IRI.
                 std::string note;
+                if (node_iri)
+                {
+                    _n->out("Node '" + node_iri->name + "' ('" + node_iri->language + "') / '" + name_in_target_lang + "' ('" + target_lang + "') does not exist yet in either language => created it.", true);
+                    return;
+                }
                 if (const auto elsewhere = named_elsewhere(*_n, name_in_current_lang, current_lang); !elsewhere.empty())
                     note = " Note: '" + name_in_current_lang + "' also names " + list_holders(elsewhere) + "; the node created here is a different one.";
                 _n->out("Node '" + name_in_current_lang + "' ('" + current_lang + "') / '" + name_in_target_lang + "' ('" + target_lang + "') does not exist yet in either language => created it." + note, true);
+            }
+            else if (node_iri)
+            {
+                _n->set_name(node_in_target_lang, node_iri->name, node_iri->language, true);
+
+                // The node is now the one that the table maps the IRI onto,
+                // and looking the IRI up records the row through which the
+                // mapping occurs, just as creating the node via the table
+                // does: a saved network then brings that row along.
+                (void)_n->find_iri(node_iri_text);
+                _n->out("Node '" + name_in_target_lang + "' ('" + target_lang + "') exists, assigned name '" + node_iri->name + "' in '" + node_iri->language + "'.", true);
             }
             else
             {
@@ -221,7 +272,7 @@ namespace zelph::console
         else if (node_in_target_lang == 0)
         {
             _n->set_name(node_in_current_lang, name_in_target_lang, target_lang, true);
-            _n->out("Node '" + name_in_current_lang + "' ('" + current_lang + "') exists, assigned name '" + name_in_target_lang + "' in '" + target_lang + "'.", true);
+            _n->out("Node '" + shown_name + "' ('" + shown_lang + "') exists, assigned name '" + name_in_target_lang + "' in '" + target_lang + "'.", true);
         }
         else if (node_in_current_lang == node_in_target_lang)
         {
@@ -233,22 +284,22 @@ namespace zelph::console
             // re-imported into a live session reported a structural repair
             // that never happened. The same mistake the same-language branch
             // above already answers for a plain rename.
-            _n->out("Node '" + name_in_current_lang + "' ('" + current_lang + "') is already the node named '"
+            _n->out("Node '" + shown_name + "' ('" + shown_lang + "') is already the node named '"
                         + name_in_target_lang + "' in '" + target_lang + "'.",
                     true);
         }
-        else if (name_in_current_lang == _n->get_name(node_in_current_lang, current_lang, false) && name_in_target_lang == _n->get_name(node_in_target_lang, target_lang, false))
+        else if ((node_iri || name_in_current_lang == _n->get_name(node_in_current_lang, current_lang, false)) && name_in_target_lang == _n->get_name(node_in_target_lang, target_lang, false))
         {
             // Announced once it has happened: set_name refuses the merges it
             // is unable to perform, and a prior announcement had been
             // displayed above the refusal, as though the merge had already
             // been executed.
             _n->set_name(node_in_current_lang, name_in_target_lang, target_lang, true);
-            _n->out("Node '" + name_in_current_lang + "' ('" + current_lang + "') / '" + name_in_target_lang + "' ('" + target_lang + "') have the requested names, but are different nodes => Merging them.", true);
+            _n->out("Node '" + shown_name + "' ('" + shown_lang + "') / '" + name_in_target_lang + "' ('" + target_lang + "') have the requested names, but are different nodes => Merging them.", true);
         }
         else
         {
-            throw std::runtime_error("Node '" + name_in_current_lang + "' ('" + current_lang + "') / '" + name_in_target_lang + "' ('" + target_lang + "') exists in both languages as different nodes => did not do anything)");
+            throw std::runtime_error("Node '" + shown_name + "' ('" + shown_lang + "') / '" + name_in_target_lang + "' ('" + target_lang + "') exists in both languages as different nodes => did not do anything)");
         }
     }
 

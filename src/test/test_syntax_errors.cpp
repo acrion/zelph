@@ -200,6 +200,124 @@ TEST_CASE("syntax errors: a statement of two parts is named, not reported as an 
                              std::runtime_error); });
 }
 
+// An IRI acts as a leaf in the syntax tree, just as a name and a blank node
+// do, and the message spells it exactly as it was typed: enclosed within angle
+// brackets, followed by a path marker if one is present, and a prefixed name
+// with its prefix. Taken for structure, the IRI would appear as "(...)
+// father", and when expanded, the message would show a text that the line does
+// not hold.
+TEST_CASE("syntax errors: a statement of two parts names an IRI as it was typed")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    CHECK_THROWS_WITH_AS(interactive.process("(<http://example.org/a> father, B father C) => (A grandfather C)"),
+                         doctest::Contains("condition 1 of the comma list, \"<http://example.org/a> father\""),
+                         std::runtime_error);
+    CHECK_THROWS_WITH_AS(interactive.process("(A father B, B <http://example.org/p> C) => (A <http://example.org/p>)"),
+                         doctest::Contains("the consequence, \"A <http://example.org/p>\""),
+                         std::runtime_error);
+    CHECK_THROWS_WITH_AS(interactive.process("(father <http://example.org/a>⁺, x likes y) => (x is z)"),
+                         doctest::Contains("condition 1 of the comma list, \"father <http://example.org/a>⁺\""),
+                         std::runtime_error);
+    CHECK_THROWS_WITH_AS(interactive.process("(rdf:type father, B father C) => (A grandfather C)"),
+                         doctest::Contains("condition 1 of the comma list, \"rdf:type father\""),
+                         std::runtime_error);
+
+    // The way out is provided through the same tokens, and an IRI may be
+    // typed as the operand of the self-fact sugar.
+    CHECK_THROWS_WITH_AS(interactive.process("(<http://example.org/a> father, B father C) => (A grandfather C)"),
+                         doctest::Contains("self-fact \":father <http://example.org/a>\", which is \"<http://example.org/a> father <http://example.org/a>\""),
+                         std::runtime_error);
+}
+
+// A text enclosed in angle brackets that begins as an IRI and turns out to be
+// none is refused for what it is before the statement is rejected for its
+// shape, just as a malformed blank token is. Refused for its shape, the line
+// would receive the advice to write the self-fact ":father
+// <http://example.org/a{b>", which repeats the malformed text and fails once
+// more.
+TEST_CASE("syntax errors: a malformed IRI in a statement of two parts is reported as the IRI error")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    for (const std::string line : {"(<http://example.org/a{b> father, x likes y) => (x is z)",
+                                   "(x likes y, father <http://example.org/a{b>) => (x is z)",
+                                   "((k says <http://example.org/a{b>) father, x likes y) => (x is z)"})
+    {
+        CAPTURE(line);
+        std::string message;
+        try
+        {
+            interactive.process(line);
+        }
+        catch (const std::exception& e)
+        {
+            message = e.what();
+        }
+        CHECK(message.find("\"<http://example.org/a{b>\" is not an IRI: \"{\" cannot stand in an IRI.") != std::string::npos);
+        CHECK(message.find("self-fact") == std::string::npos);
+        CHECK(message.find("left off") == std::string::npos);
+    }
+}
+
+// The same applies to a token starting with a prefix in force and
+// followed by no local name: it constitutes an error that names the
+// token. Refused due to its shape, the line would get the advice to
+// write the self-fact ":father rdf:a/b", which only results in that
+// error.
+TEST_CASE("syntax errors: a malformed prefixed name in a statement of two parts is reported as the prefixed-name error")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    for (const std::string line : {"(rdf:a/b father, x likes y) => (x is z)",
+                                   "(x likes y, father rdf:a/b) => (x is z)"})
+    {
+        CAPTURE(line);
+        std::string message;
+        try
+        {
+            interactive.process(line);
+        }
+        catch (const std::exception& e)
+        {
+            message = e.what();
+        }
+        CHECK(message.find("\"rdf:a/b\" is not a prefixed name") != std::string::npos);
+        CHECK(message.find("self-fact") == std::string::npos);
+    }
+}
+
+// An IRI bearing a path marker in a position other than the predicate's is
+// refused for that reason too, before the statement is refused on account of
+// its shape. Refused due to its shape, the line would get the advice to
+// write the self-fact ":father <http://example.org/a>⁺", whose operand is
+// the same error. In the predicate's position, the marker is in its place,
+// and the statement is refused for its shape with the token as it was typed.
+TEST_CASE("syntax errors: a path marker behind an IRI that is no predicate, in a statement of two parts, is reported as the marker error")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    std::string message;
+    try
+    {
+        interactive.process("(<http://example.org/a>⁺ father, x likes y) => (x is z)");
+    }
+    catch (const std::exception& e)
+    {
+        message = e.what();
+    }
+    CHECK(message.find("\"<http://example.org/a>⁺\" carries a path marker") != std::string::npos);
+    CHECK(message.find("self-fact") == std::string::npos);
+
+    CHECK_THROWS_WITH_AS(interactive.process("(father <http://example.org/a>⁺, x likes y) => (x is z)"),
+                         doctest::Contains("is a subject and a predicate"),
+                         std::runtime_error);
+}
+
 // ---------------------------------------------------------------------------
 // What an UNPARSABLE statement is told.
 //

@@ -1486,40 +1486,24 @@ Error: "zelph:lt" compares two bound terms and binds neither -- no condition bin
 "B". Bind it with a positive condition.
 ```
 
-**The names** are nodes within the language `zelph`, the default language of a session, and form part of the engine’s vocabulary, alongside `closure`: none of them is present before being named, and none can be given to another node or taken from its own. When operating under a different `.lang`, `zelph:lt` functions as a regular name in that language, and the condition acts as a standard pattern, matching only facts stated under that name. To write a comparison in that context, first assign the node a name in that language using `.name zelph:lt <lang> <name>` while under `.lang zelph`:
+**The names** are nodes within the language `zelph`, the default language of a session, and form part of the engine’s vocabulary, alongside `closure`: none of them is present before being named, and none can be given to another node or taken from its own. Under every `.lang` they are accessed via the predeclared [prefix](concepts.md#iris-and-prefixes) `zelph:`: `zelph:lt` is the IRI `<https://zelph.org/ns#lt>`, which the engine maps to its corresponding node, meaning a rule typed under `.lang de` compares identically to one typed under `.lang zelph`:
 
 ```
 zelph> .import decimal-arithmetic
-zelph+> .name zelph:lt de kleiner
-Node 'zelph:lt' ('zelph') / 'kleiner' ('de') does not exist yet in either language => created it.
 zelph+> .lang de
 de+> Q1 Einwohner &1500
 de> Q2 Einwohner &2700
-de> (X Einwohner A, Y Einwohner B, A kleiner B) => (X "weniger Einwohner als" Y)
-((X Einwohner A), (Y Einwohner B), (A kleiner B)) => (X "weniger Einwohner als" Y)
-(Q1 "weniger Einwohner als" Q2) ⇐ {(Q1 Einwohner &1500) (Q2 Einwohner &2700) (&1500 kleiner &2700)}
+de> (X Einwohner A, Y Einwohner B, A zelph:lt B) => (X "weniger Einwohner als" Y)
+((A zelph:lt B), (Y Einwohner B), (X Einwohner A)) => (X "weniger Einwohner als" Y)
+(Q1 "weniger Einwohner als" Q2) ⇐ {(&1500 zelph:lt &2700) (Q2 Einwohner &2700) (Q1 Einwohner &1500)}
 de> .explain Q1 "weniger Einwohner als" Q2
 Q1 "weniger Einwohner als" Q2
-   ├─ Q1 Einwohner &1500  [axiom]
    ├─ Q2 Einwohner &2700  [axiom]
-   └─ &1500 kleiner &2700  [compared]
+   ├─ Q1 Einwohner &1500  [axiom]
+   └─ &1500 zelph:lt &2700  [compared]
 ```
 
-A name in `wikidata` functions similarly, but alters the display in other contexts: following `.name zelph:lt wikidata lt`, the condition prints as `"lt - zelph:lt"` under `.lang zelph`, and as `"lt - kleiner"` under a language where the node is named `kleiner`, neither of which can be read back. The node can also be reached without a name of its own in that language, via Janet, using `zelph/resolve` and the [unquote](janet.md#referencing-janet-variables-in-zelph-unquote):
-
-```
-zelph> .import decimal-arithmetic
-zelph+> .lang wikidata
-wikidata+> %(def lt (zelph/resolve "zelph:lt" "zelph"))
-<zelph/node zelph:lt>
-wikidata> Q1 P1082 &1500
-wikidata> Q2 P1082 &2700
-wikidata> (X P1082 A, Y P1082 B, A ,lt B) => (X "less populous than" Y)
-((X P1082 A), (Y P1082 B), (A zelph:lt B)) => (X "less populous than" Y)
-(Q1 "less populous than" Q2) ⇐ {(Q1 P1082 &1500) (Q2 P1082 &2700) (&1500 zelph:lt &2700)}
-```
-
-Along this route, the echo prints the condition with the node’s name, `zelph:lt`, which reads back as that specific node only under `.lang zelph`.
+The node may also carry a name in a different language: `.name zelph:lt de kleiner`, typed under `.lang zelph`, names it `kleiner` in `de`, making `A kleiner B` the same condition as `A zelph:lt B` there. A name in `wikidata` functions similarly, but alters the display in other contexts: following `.name zelph:lt wikidata lt`, the condition prints as `"lt - zelph:lt"` under `.lang zelph`, and as `"lt - kleiner"` under a language where the node is named `kleiner`, neither of which can be read back.
 
 Under a different language, a signed number is expressed via `zelph/int` or `zelph/fact` with nodes resolved in `zelph`, since a typed `(neg zint N)` there is a term within that language, which is not a number despite printing identically.
 

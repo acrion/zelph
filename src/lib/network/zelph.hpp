@@ -28,6 +28,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "answer.hpp"
 #include "fact_structure_types.hpp"
 #include "io/output.hpp"
+#include "namespace_table.hpp"
 #include "network.hpp"
 #include "numeric_order.hpp"
 
@@ -36,12 +37,14 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace zelph::network
@@ -281,6 +284,108 @@ namespace zelph::network
         // std::invalid_argument for an id that is not one of a blank node.
         Node blank(Node id);
 
+        // The node associated with an IRI, created when the graph does not
+        // yet hold it: the node to which the namespace table maps the IRI,
+        // being either the node of a name in the language of a row, or else
+        // the node named by the full IRI in the IRI language
+        // (string::iri_language). An IRI is never a core node: if its row
+        // gives the spelling of one, or a name that a core node carries, it
+        // is named in the IRI language. Throws std::invalid_argument when
+        // given text that is not an absolute IRI (string::is_absolute_iri),
+        // and std::runtime_error for an IRI in the namespace of the engine's
+        // own vocabulary that stands for no name of that vocabulary
+        // (is_reserved_name): the node of such an IRI is found where a
+        // loaded network holds it, and is never created. Like node(), it
+        // writes to the graph and belongs to the thread performing the
+        // writing.
+        Node iri(std::string_view iri);
+
+        // Throws what iri() throws for a text that is not an absolute
+        // IRI, so that a caller that only looks a node up refuses such a
+        // text in the same words.
+        static void require_absolute_iri(std::string_view iri);
+
+        // The node that iri() would answer, or 0 if the graph holds none, also
+        // in the case of a text that is not an absolute IRI. Creates nothing.
+        Node find_iri(std::string_view iri) const;
+
+        // The canonical IRI of a node, or the empty string if the node has
+        // none: an IRI that iri() maps onto this node, which is its name in
+        // the IRI language or the namespace of a row followed by the rest
+        // of its name in the language of that row. When several IRIs name
+        // the node, as can occur when two rows map onto a single name, the
+        // answer is the one that comes first in the order of its bytes. It
+        // only reads, so any thread may ask.
+        std::string iri_of(Node node) const;
+
+        // Where iri() maps an IRI: the naming language and the name. It
+        // creates nothing and notes no row; of the graph it inquires
+        // solely whether a core node carries the name.
+        struct IriName
+        {
+            std::string language;
+            std::string name;
+            bool        through_row{false}; // false: the complete IRI within the IRI language
+        };
+        IriName map_iri(std::string_view iri) const;
+
+        // Registers a row within the namespace table. A row equal to one
+        // already registered has no effect. A row for a namespace through
+        // which a node of this network was previously mapped is not
+        // permitted, since the same IRI must continue to name the same node:
+        // the recorded row remains unchanged, and the session is informed
+        // once per namespace. For the same reason, a row is refused, with a
+        // std::runtime_error that names the first such node and their
+        // number, when the network holds a node whose IRI would be mapped by
+        // the table with that row to a different name than the one the node
+        // currently carries: either a name in the IRI language under the
+        // namespace of the row, or a name in the language of a recorded row
+        // with a shorter namespace whose IRI falls under the new one. A row
+        // for a namespace within that of the engine's own vocabulary is
+        // refused. Throws std::invalid_argument for a row that cannot be
+        // registered (NamespaceTable::make_entry). The registration does not
+        // create any node.
+        void register_namespace(NamespaceRow row);
+
+        // The rows in force, and those among them through which a node of
+        // this network was mapped, which a save writes into the file. Both
+        // in the order of the bytes of their namespaces.
+        std::vector<NamespaceRow> namespace_rows() const;
+        std::vector<NamespaceRow> recorded_namespace_rows() const;
+
+        // The table in its present state, for a reader that maps numerous
+        // IRIs: it stays valid and unchanged while the reader holds it.
+        std::shared_ptr<const NamespaceTable> namespace_table() const;
+
+        // The prefixes that the line being read might employ in addition
+        // to the predeclared ones (string::predeclared_prefixes), each
+        // paired with the IRI it represents. The script layer sets them
+        // whenever the line it reads belongs to a different document or a
+        // prefix is declared; the engine reads them to expand a prefixed
+        // name and to print a name that would otherwise be read as one.
+        using Prefixes = std::vector<std::pair<std::string, std::string>>;
+        void set_declared_prefixes(Prefixes declared) const;
+
+        // The IRI of a token whose part preceding the first colon is a
+        // prefix in force, or nothing for any other token, which then is
+        // the name it always was. Throws std::runtime_error, naming the
+        // token, if the prefix is in force and the part following it is no
+        // local name.
+        std::optional<std::string> expand_prefixed_name(std::string_view token) const;
+
+        // The test preceding expand_prefixed_name, for a caller that
+        // reads many tokens: false when a token starts with no
+        // predeclared prefix and the session has declared none, which
+        // applies to every token in a script that writes no RDF except
+        // those beginning with one of a few letters.
+        bool may_be_prefixed_name(std::string_view token) const noexcept;
+
+        // Whether `name`, printed bare, would be read as a prefixed name
+        // that is not `node`: it begins with a prefix in force, and the IRI
+        // it expands to is not an IRI of that node, or it fails to expand
+        // altogether. Such a name is printed within quotation marks.
+        bool prefix_misreads(std::string_view name, Node node) const;
+
         // The kind of node an id represents is determined solely by the
         // class containing the id, and by nothing else, hence any thread
         // can query it without requiring the node to exist. `named` is the
@@ -314,6 +419,63 @@ namespace zelph::network
         // node can carry -- the empty one -- ensuring that a caller relying
         // solely on lookup reports it alike.
         static void check_node_name(const std::string& name);
+
+        // Throws unless `name` can serve as the name of `node` in the IRI
+        // language: an absolute IRI that no row of the namespace table maps
+        // onto another name and that is not part of the namespace of the
+        // engine's own vocabulary, for a named node that is not a core
+        // node. A blank node, a statement, a variable, and the text of a
+        // rule (node_kind) are not named nodes. `node` is 0 when referring
+        // to a node that has not yet been created. Every path that gives a
+        // name asks this for that language and for no other.
+        void check_iri_name(const std::string& name, Node node) const;
+
+        // Whether `name` in `lang` is positioned under the prefix "zelph:"
+        // within the language zelph, which is owned by the engine, yet
+        // does not serve as a name within the engine's vocabulary
+        // (engine_vocabulary). Such a name never attains existence: a
+        // later engine might assign it meaning, and a node named by a
+        // script in that way would then be taken for the engine's.
+        static bool is_reserved_name(std::string_view name, std::string_view lang);
+
+        // Throws for a name that is_reserved_name answers true for,
+        // unless `node` already carries it, as a node from a loaded
+        // network may. `node` is 0 for a node that the caller intends to
+        // create. Every path that gives a name asks this.
+        void refuse_reserved_name(Node node, const std::string& name, const std::string& lang) const;
+
+    private:
+        Node node_of_name(const std::string& name, const std::string& lang);
+
+        // NamespaceTable::map, governed by the rule that an IRI never
+        // functions as a core node: when a row gives the spelling of one,
+        // or a name that a core node carries in the language of the row,
+        // the IRI is assigned a name in the IRI language. `carrier`
+        // receives the node that carries the name of the row, 0 if the
+        // graph holds none.
+        NamespaceTable::Mapping map_through(const NamespaceTable& table, std::string_view iri, std::string& buffer, Node& carrier) const;
+
+        // find_iri(), and whether the row that applied is noted as one
+        // through which a node of the network was mapped. Printing a node
+        // asks without the note.
+        Node lookup_iri(std::string_view iri, bool note) const;
+
+        // Throws when the network holds a node whose IRI `next` maps to a
+        // different name than `current` does, where `next` is `current` with
+        // `row` added or put in place of a row through which no node was mapped
+        // (register_namespace).
+        void refuse_displacing_row(const NamespaceTable& current, const NamespaceTable& next, const NamespaceRow& row) const;
+
+        // Whether `token` begins with a prefix in force and its colon,
+        // which is asked behind a test of its first character.
+        // `iri_namespace` is what the prefix stands for, and `colon`
+        // denotes the position of the colon.
+        bool prefix_in_force(std::string_view token, std::string& iri_namespace, std::size_t& colon) const;
+
+    public:
+        // Whether a token with this spelling is read as a prefixed name: it
+        // begins with a prefix in force followed by its colon.
+        bool reads_as_prefixed_name(std::string_view token) const;
 
         // get_left(b).size() and get_right(b).size(), without copying the set.
         std::size_t left_count(Node b) const;
@@ -1013,9 +1175,16 @@ namespace zelph::network
         /// carrier holds it. A network without this node was imported
         /// previously.
         static const char* wikidata_labels_marker_name();
-        std::string        get_name(const Node node, std::string lang = "", const bool fallback = false) const;
-        std::string        get_formatted_name(Node node, const std::string& lang) const;
-        bool               has_name(Node node, const std::string& lang) const;
+        // The name of a node in `lang` (the current language if empty), or
+        // the empty string. With `fallback`, a node lacking such a name
+        // responds using its core spelling, followed by its name in `en`,
+        // then in `zelph`, then in any other language, and last in the IRI
+        // language. `iri`, when provided, is set when the answer
+        // corresponds to the name in the IRI language: that name is an IRI,
+        // and what prints it writes it as one.
+        std::string get_name(const Node node, std::string lang = "", const bool fallback = false, bool* iri = nullptr) const;
+        std::string get_formatted_name(Node node, const std::string& lang, bool* iri = nullptr) const;
+        bool        has_name(Node node, const std::string& lang) const;
         // Whether the node is a core node or possesses a name in any
         // language.
         bool        is_named_any(Node node) const;

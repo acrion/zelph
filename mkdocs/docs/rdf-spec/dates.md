@@ -107,20 +107,20 @@ Two intervals stand in exactly one of three relations:
 
 The three mutually exclude one another, and one of them always remains valid. When the bounds are day numbers, "overlapping" means "possibly the same day"; when they are instants, "possibly the same second".
 
-For bounds that are day numbers – covering every value in Wikidata – each relation consists of one comparison between numbers, or of two for "overlapping", and a rule writes them using the engine’s numeric comparisons. The session below is a genuine execution on today’s engine. The three expansion statements are manually written, as an expander will do; `y1990`, `may1990`, and `d1989-12-31` stand for value nodes.
+For bounds that are day numbers – covering every value in Wikidata – each relation consists of one comparison between numbers, or of two for "overlapping", and a rule writes them using the engine’s numeric comparisons. The session below is a genuine execution on today’s engine. The three expansion statements are manually written, as an expander will do, with the plain predicate `has-interval` in place of `zelph:interval`, a name that a script cannot introduce, since the prefix `zelph:` is owned by the engine; `y1990`, `may1990`, and `d1989-12-31` stand for value nodes.
 
 ```
 zelph> .import decimal-arithmetic
 zelph+> .import integer-arithmetic
 zelph> %(zelph/no-selffact-sugar "interval")
-zelph> y1990 zelph:interval (&2447893 interval &2448257)
-zelph> may1990 zelph:interval (&2448013 interval &2448043)
-zelph> d1989-12-31 zelph:interval (&2447892 interval &2447892)
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), L zelph:lt G) => (A before B)
+zelph> y1990 has-interval (&2447893 interval &2448257)
+zelph> may1990 has-interval (&2448013 interval &2448043)
+zelph> d1989-12-31 has-interval (&2447892 interval &2447892)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), L zelph:lt G) => (A before B)
 ...
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), F zelph:gt M) => (A after B)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), F zelph:gt M) => (A after B)
 ...
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), A != B, L zelph:ge G, F zelph:le M) => (A overlaps B)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), A != B, L zelph:ge G, F zelph:le M) => (A overlaps B)
 ...
 zelph> A before B
 Answer: d1989-12-31 before y1990
@@ -141,15 +141,15 @@ A comparison condition derives nothing and leaves no trace of how the verdict wa
 zelph> .import decimal-arithmetic
 zelph+> .import integer-arithmetic
 zelph> %(zelph/no-selffact-sugar "interval")
-zelph> y1990 zelph:interval (&2447893 interval &2448257)
-zelph> d1991-01-01 zelph:interval (&2448258 interval &2448258)
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), A != B) => (L cmp G)
-zelph+> (A zelph:interval (F interval L), B zelph:interval (G interval M), L < G) => (A before B)
-(y1990 before d1991-01-01) ⇐ {(&2448257 < &2448258) (y1990 zelph:interval (&2447893 interval &2448257)) (d1991-01-01 zelph:interval (&2448258 interval &2448258))}
+zelph> y1990 has-interval (&2447893 interval &2448257)
+zelph> d1991-01-01 has-interval (&2448258 interval &2448258)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), A != B) => (L cmp G)
+zelph+> (A has-interval (F interval L), B has-interval (G interval M), L < G) => (A before B)
+(y1990 before d1991-01-01) ⇐ {(&2448257 < &2448258) (y1990 has-interval (&2447893 interval &2448257)) (d1991-01-01 has-interval (&2448258 interval &2448258))}
 zelph> .explain y1990 before d1991-01-01
 y1990 before d1991-01-01
-   ├─ y1990 zelph:interval (&2447893 interval &2448257)  [axiom]
-   ├─ d1991-01-01 zelph:interval (&2448258 interval &2448258)  [axiom]
+   ├─ y1990 has-interval (&2447893 interval &2448257)  [axiom]
+   ├─ d1991-01-01 has-interval (&2448258 interval &2448258)  [axiom]
    └─ &2448257 < &2448258
       ├─ (&2448257 lcmp &2448258) res lt
       │  ├─ (7 dcmp 8) res lt  [axiom]
@@ -164,15 +164,15 @@ The two other relations read the same comparisons. "Certainly after" is the `<` 
 zelph> .import decimal-arithmetic
 zelph+> .import integer-arithmetic
 zelph> %(zelph/no-selffact-sugar "interval")
-zelph> y1990 zelph:interval (&2447893 interval &2448257)
-zelph> may1990 zelph:interval (&2448013 interval &2448043)
-zelph> d1989-12-31 zelph:interval (&2447892 interval &2447892)
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), A != B) => (L cmp G)
-zelph+> (A zelph:interval (F interval L), B zelph:interval (G interval M), L < G) => (A before B)
+zelph> y1990 has-interval (&2447893 interval &2448257)
+zelph> may1990 has-interval (&2448013 interval &2448043)
+zelph> d1989-12-31 has-interval (&2447892 interval &2447892)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), A != B) => (L cmp G)
+zelph+> (A has-interval (F interval L), B has-interval (G interval M), L < G) => (A before B)
 ...
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), M < F) => (A after B)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), M < F) => (A after B)
 ...
-zelph> (A zelph:interval (F interval L), B zelph:interval (G interval M), A != B, (L cmp G) = R, R != lt, (M cmp F) = S, S != lt) => (A overlaps B)
+zelph> (A has-interval (F interval L), B has-interval (G interval M), A != B, (L cmp G) = R, R != lt, (M cmp F) = S, S != lt) => (A overlaps B)
 ...
 zelph> A before B
 Answer: d1989-12-31 before y1990

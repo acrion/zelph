@@ -14,6 +14,7 @@ The boxes write what the mapping produces from the quoted triples as a script un
 !!! example "Specified – not yet implemented"
 
     ```
+    .import rdf
     .prefix wd: <http://www.wikidata.org/entity/>
     .prefix wdt: <http://www.wikidata.org/prop/direct/>
     .prefix p: <http://www.wikidata.org/prop/>

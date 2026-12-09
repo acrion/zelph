@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "zelph.hpp"
 
+#include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "string/string_utils.hpp"
 #include "zelph_impl.hpp"
@@ -404,6 +405,8 @@ void Zelph::set_name(const Node         node,
                      const bool         merge_on_conflict)
 {
     if (lang.empty()) lang = _lang;
+    if (lang == string::iri_language) check_iri_name(name, node);
+    refuse_reserved_name(node, name, lang);
 
 #if _DEBUG
     diagnostic_stream() << "Node " << node << " has name '" << name
@@ -516,6 +519,18 @@ Node Zelph::set_name(const std::string& name_in_current_lang,
     if (lang.empty() || lang == _lang)
     {
         throw std::runtime_error("Zelph::set_name: Source and target language must not be the same");
+    }
+    if (lang == string::iri_language) check_iri_name(name_in_given_lang, get_node(name_in_current_lang, _lang));
+
+    // Neither of the two names comes into being under the prefix that the
+    // engine reserves, and the node that a loaded network named in this
+    // way merges with no other: each name passes only where its node is
+    // the one the other name finds, or where the other name finds none.
+    {
+        const Node current = get_node(name_in_current_lang, _lang, true);
+        const Node given   = get_node(name_in_given_lang, lang, true);
+        refuse_reserved_name(current == 0 ? given : current, name_in_given_lang, lang);
+        refuse_reserved_name(given == 0 ? current : given, name_in_current_lang, _lang);
     }
 
     // -------------------------------------------------------------------------
@@ -866,10 +881,11 @@ Node Zelph::set_name(const std::string& name_in_current_lang,
     return merge_into;
 }
 
-std::string Zelph::get_name(const Node node, std::string lang, const bool fallback) const
+std::string Zelph::get_name(const Node node, std::string lang, const bool fallback, bool* const iri) const
 {
     // The language currently published, as per get_node.
     if (lang.empty()) lang = _pImpl->published_lang();
+    if (iri != nullptr) *iri = false;
 
     auto lookup = [&](const std::string& language) -> std::string_view
     {
@@ -887,6 +903,7 @@ std::string Zelph::get_name(const Node node, std::string lang, const bool fallba
     {
         if (std::string_view sv = lookup(lang); !sv.empty())
         {
+            if (iri != nullptr && lang == string::iri_language) *iri = true;
             return std::string(sv);
         }
 
@@ -921,16 +938,36 @@ std::string Zelph::get_name(const Node node, std::string lang, const bool fallba
                 }
             }
 
+            // The IRI language comes last: a node bearing a name in any
+            // other language is shown by that name, and only a node
+            // named exclusively by its IRI is shown by the IRI itself.
+            // The loop notes the names of that language as it passes
+            // them, thus the order costs no lookup of its own.
+            const name_of_node_map* iri_names = nullptr;
             for (const auto& [language, map] : _pImpl->_name_of_node)
             {
                 if (language == lang || language == "en" || language == "zelph")
                 {
                     continue;
                 }
+                if (language == string::iri_language)
+                {
+                    iri_names = &map;
+                    continue;
+                }
 
                 auto it = map.find(node);
                 if (it != map.end())
                 {
+                    return std::string(it->second);
+                }
+            }
+
+            if (iri_names != nullptr)
+            {
+                if (const auto it = iri_names->find(node); it != iri_names->end())
+                {
+                    if (iri != nullptr) *iri = true;
                     return std::string(it->second);
                 }
             }
@@ -951,12 +988,14 @@ std::string Zelph::get_name(const Node node, std::string lang, const bool fallba
 // If in Wikidata mode (has_language("wikidata") && lang != "wikidata"), get_formatted_name prepends Wikidata IDs to names with " - " separator
 // for nodes that have both a name in the requested language and a Wikidata ID, so that a rendered leaf carries both.
 // DerivationExport::identifier undoes the composition again to recover the node; a reader of the rendered text sees both.
-std::string Zelph::get_formatted_name(const Node node, const std::string& lang) const
+std::string Zelph::get_formatted_name(const Node node, const std::string& lang, bool* const iri) const
 {
+    if (iri != nullptr) *iri = false;
+
     const bool is_wikidata_mode = has_language("wikidata") && lang != "wikidata";
     if (!is_wikidata_mode)
     {
-        return get_name(node, lang, true);
+        return get_name(node, lang, true, iri);
     }
 
     std::string wikidata_name = get_name(node, "wikidata", false);
@@ -974,14 +1013,14 @@ std::string Zelph::get_formatted_name(const Node node, const std::string& lang) 
     if (name.empty() || name == wikidata_name)
     {
         // either lang != "zelph", or there is no English name of `node`, or its English nam is identical with the Wikidata name
-        name = get_name(node, lang, false);
+        name = get_name(node, lang, false, iri);
     }
 
     if (name.empty())
     {
         if (wikidata_name.empty())
         {
-            return get_name(node, lang, true); // Fallback, no prepend
+            return get_name(node, lang, true, iri); // Fallback, no prepend
         }
         else
         {
@@ -1579,7 +1618,10 @@ void Zelph::Impl::assign_label_ranked_locked(const Node node, const std::string&
 
 void Zelph::assign_label_ranked(const Node node, const std::string& label, std::string lang)
 {
+    if (lang == string::iri_language) check_iri_name(label, node);
+
     if (lang.empty()) lang = _lang;
+    refuse_reserved_name(node, label, lang);
 
     std::unique_lock lock_node(_pImpl->_mtx_node_of_name);
     std::unique_lock lock_name(_pImpl->_mtx_name_of_node);
