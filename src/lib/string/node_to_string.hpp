@@ -29,7 +29,9 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <zelph_export.h>
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -162,6 +164,36 @@ namespace zelph::string
     // or 0 when `digits` is anything other than a valid sequence or the id
     // is not that of a blank node.
     ZELPH_EXPORT network::Node blank_id_of_digits(std::string_view digits);
+
+    // The form a value node is printed in, which is the form Turtle uses when
+    // writing a literal: the lexical form enclosed in double quotes, followed by
+    // "@" and the tag in lowercase for a language-tagged string, and otherwise by
+    // "^^" and the datatype, as iri_reference writes an IRI. Inside the quotes, a
+    // backslash, a quote, a line feed, a carriage return, and a tab are written as
+    // the escapes \\ \" \n \r \t, and every other control character (U+0000 to
+    // U+001F, U+007F to U+009F) as \u followed by its four hexadecimal digits. This
+    // also applies to the two guillemets, which serve to mark a name within a
+    // rendering (mark_identifier): the form does not carry identifier marks and
+    // holds no guillemet that might be taken for one.
+    ZELPH_EXPORT std::string literal_reference(std::string_view lexical, std::string_view datatype, std::string_view lang);
+
+    // What a value node is printed as when the graph does not hold its
+    // text: a form that begins as a literal does and names no datatype, so
+    // that it is read back as no node.
+    ZELPH_EXPORT std::string textless_literal_reference();
+
+    // What the form of literal_reference that begins at `at` says, and how
+    // many bytes it takes. Nothing where no such form begins: the reader
+    // of a rendering asks this at every quote that stands outside the
+    // identifier marks, where a name written in quotes also commences.
+    struct LiteralReference
+    {
+        std::string lexical;
+        std::string datatype;
+        std::string lang;
+        std::size_t length{0};
+    };
+    ZELPH_EXPORT std::optional<LiteralReference> read_literal_reference(std::string_view text, std::size_t at);
 
     /// A query's condition, expressed exactly as entered: a negated
     /// condition appearing on its own line prints as `¬(P)`, just like in a

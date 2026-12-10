@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "adjacency_set.hpp"
 #include "node_map_sizing.hpp"
+#include "value_store.hpp"
 
 #include <ankerl/unordered_dense.h>
 
@@ -311,6 +312,16 @@ namespace zelph::network
             // the sole location that prevents annotations from surviving
             // beyond their associated node.
             erase_annotations(node);
+
+            // Due to the same reason, it is where a value node leaves the
+            // value store: its record turns dead, and its text stays in the
+            // arena (ValueStore::erase). Every other node pays the test of
+            // its id class.
+            if (is_literal(node))
+            {
+                std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+                _values.erase(node);
+            }
         }
 
         void merge(Node from, Node into)
@@ -526,12 +537,12 @@ namespace zelph::network
                 ;
 
             // The identifiers from blank_class onward are blank nodes (see
-            // is_blank), above them the range kept for the nodes of literal
-            // values, then set patterns (see is_value_set_pattern) and,
-            // starting from recipe_floor upward, parts of rule-built
-            // collections (see is_recipe); a counter positioned there would
-            // be read as one of these. In practice, 2^58 creates are
-            // unattainable.
+            // is_blank), above them the value nodes (see is_literal), which
+            // take their sequence numbers from a counter of their own, then
+            // set patterns (see is_value_set_pattern) and, starting from
+            // recipe_floor upward, parts of rule-built collections (see
+            // is_recipe); a counter positioned there would be read as one
+            // of these. In practice, 2^58 creates are unattainable.
             if (_last >= counter_limit)
             {
                 throw std::logic_error("Network::create: the node counter reached the ids reserved for blank nodes, literal values, set patterns and rule-built collections");
@@ -705,8 +716,9 @@ namespace zelph::network
         //         the core nodes, and every collection that is in no class
         //         below; with bits 63..58 equal to 000001 a blank node
         //         (is_blank), whose 58 payload bits come from a hash and
-        //         from no counter; with bits 63..59 equal to 00001 the range
-        //         kept for the nodes of literal values
+        //         from no counter; with bits 63..59 equal to 00001 a value
+        //         node (is_literal), the node of an RDF literal, whose 59
+        //         payload bits are a sequence number of the value store
         //   0001  a set pattern that set() built outside the template scope
         //         (create_value_set_pattern)
         //   0010  a value recipe: the term a firing builds for a template
@@ -743,6 +755,23 @@ namespace zelph::network
         static Node blank_id(const std::uint64_t digest)
         {
             return blank_class | (digest & blank_payload);
+        }
+
+        // A value node, the node representing an RDF literal: bits
+        // 63..59 are equal to 00001. Much like a blank node, it is an
+        // atom to any reader of a statement, and its identifier says
+        // what it is by itself.
+        static bool is_literal(Node a)
+        {
+            return ValueStore::is_value_id(a);
+        }
+
+        // A blank node or a value node: the atoms located above the node
+        // counter, within a single test. Neither serves as the predicate
+        // of a statement.
+        static bool is_blank_or_literal(Node a)
+        {
+            return a >= counter_limit && a < value_set_pattern_class;
         }
 
         // Whether the subject of a statement and each of its objects is a
@@ -867,6 +896,102 @@ namespace zelph::network
                 note_created(a);
             }
             return a;
+        }
+
+        // --- Value nodes ---
+        //
+        // The node of an RDF literal is located via its content, just as a
+        // named node is located via its name: the lexical form byte for
+        // byte, the IRI of the datatype, and the tag of a language-tagged
+        // string, which the caller gives in lowercase. The value store
+        // holds the three and the index over them (ValueStore). Whether
+        // the content constitutes a literal at all -- the IRI absolute,
+        // the tag well-formed and present exactly for a language-tagged
+        // string -- is the caller's responsibility to judge
+        // (Zelph::literal).
+        //
+        // Any number of threads may find and create value nodes
+        // simultaneously. A lookup takes the store's lock in shared mode
+        // and nothing else. A creation takes both adjacency locks and
+        // subsequently the store's lock, all three in exclusive mode, and
+        // performs one final check before it creates, ensuring that two
+        // threads requesting the same new literal result in a single node.
+        // The order of lock acquisition follows that of a removal, which
+        // holds the adjacency locks when it reaches the store.
+        //
+        // A network that has created no value node leaves the store
+        // untouched (_values_awake): a lookup, the count, and the clearing
+        // before a load answer without the lock.
+
+        // The literal's node, or 0 if the graph holds none.
+        Node find_literal(const std::string_view lexical, const std::string_view datatype, const std::string_view tag) const
+        {
+            if (!_values_awake.load(std::memory_order_acquire)) return 0;
+            std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+            return _values.find(lexical, datatype, tag);
+        }
+
+        // The node corresponding to a literal, created when the graph
+        // holds none; `created` says which. A new node gets an empty entry
+        // in the node map and is recorded by the active cluster, as every
+        // created node is. Throws std::length_error for a literal the
+        // value store cannot accommodate (ValueStore::Limits).
+        Node literal(const std::string_view lexical, const std::string_view datatype, const std::string_view tag, bool* const created = nullptr)
+        {
+            if (created != nullptr) *created = false;
+            if (const Node existing = find_literal(lexical, datatype, tag)) return existing;
+
+            std::unique_lock<std::shared_mutex> lock_left(_smtx_left);
+            std::unique_lock<std::shared_mutex> lock_right(_smtx_right);
+            std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+
+            if (const Node existing = _values.find(lexical, datatype, tag)) return existing;
+
+            // A value node is introduced into the node map here and in no
+            // other location, so an entry under the id the store will
+            // assign next represents no value of this store: it came from a
+            // file that this engine did not write. The two are not merged
+            // into a single node.
+            const Node id = _values.next_id();
+            if (_nodes.find(id) != _nodes.end())
+                throw std::logic_error("Network::literal: the graph holds node " + std::to_string(id) + ", the id of the next value node, without a value");
+
+            // From this point onward, the store is no longer the one
+            // that a network devoid of a value node leaves untouched,
+            // even when the creation fails after the store has taken a
+            // part of the literal.
+            _values_awake.store(true, std::memory_order_release);
+            _values.add(lexical, datatype, tag);
+            try
+            {
+                create_entry(id);
+            }
+            catch (...)
+            {
+                _values.erase(id);
+                throw;
+            }
+            note_created(id);
+            if (created != nullptr) *created = true;
+            return id;
+        }
+
+        // The lexical form, the datatype, and the tag associated with a
+        // value node. Returns false for an id that is none, and for one
+        // whose text the store does not hold.
+        bool literal_parts(const Node a, ValueStore::Parts& out) const
+        {
+            if (!is_literal(a) || !_values_awake.load(std::memory_order_acquire)) return false;
+            std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+            return _values.parts(a, out);
+        }
+
+        // The number of value nodes within the graph.
+        std::size_t literal_count() const
+        {
+            if (!_values_awake.load(std::memory_order_acquire)) return 0;
+            std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+            return _values.size();
         }
 
         static inline Node mix_bits(Node seed, Node value)
@@ -2285,6 +2410,30 @@ namespace zelph::network
         mutable std::shared_mutex _smtx_left;
         mutable std::shared_mutex _smtx_right;
 
+        // See "Value nodes". The lock is taken after the adjacency locks by
+        // whoever holds them, and never before them.
+        ValueStore                _values;
+        mutable std::shared_mutex _smtx_values;
+
+        // Whether the store has taken a value node since the network's
+        // inception or since its most recent clearing. Set under the
+        // store's lock upon the creation of a value node, and read without
+        // it: while it remains unset, nothing takes the lock or reaches the
+        // store.
+        std::atomic<bool> _values_awake{false};
+
+        // Every value node forgotten during a load that replaces the
+        // graph: the nodes from the file are not the ones the store
+        // described. Under both adjacency locks, held exclusively. A store
+        // that took no value node remains unchanged.
+        void clear_values()
+        {
+            if (!_values_awake.load(std::memory_order_acquire)) return;
+            std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+            _values.clear();
+            _values_awake.store(false, std::memory_order_release);
+        }
+
         // See watch_removals(). Written while exclusively holding the
         // adjacency locks; `_touched` contains only watched nodes, so
         // neither grows with the graph.
@@ -2352,6 +2501,8 @@ namespace zelph::network
         static constexpr Node blank_class_mask = 0xFC00000000000000ull; // bits 63..58
         static constexpr Node blank_payload    = 0x03FFFFFFFFFFFFFFull; // the 58 hash bits that identify a blank node
         static constexpr Node counter_limit    = blank_class;
+        static_assert(ValueStore::id_class == 2 * blank_class && ValueStore::id_class + ValueStore::id_payload + 1 == value_set_pattern_class,
+                      "the value nodes take the ids between the blank nodes and the set patterns");
 
         // Called from all three node-materialization paths. Lock order is
         // always adjacency locks -> _mtx_clusters, never the reverse.

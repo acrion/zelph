@@ -2058,7 +2058,7 @@ When a contradiction is detected during fact assertion, the contradictory fact i
 Instead, a record of the contradiction is stored, making it visible in reports.
 This mechanism is central to zelph's [Wikidata ontology work](wikidata.md), where thousands of constraint violations in the knowledge graph are detected automatically.
 
-A statement that a firing leaves unwritten because a [blank node](concepts.md#blank-nodes) would serve as its predicate constitutes no contradiction: the run prints no `!` line for it, records nothing, and excludes it from its count of contradictions, yet names the rule and the blank node in a note at its end, once in a session ([Blank Nodes](rdf-spec/blank-nodes.md#a-firing-that-would-make-one-a-predicate)).
+A statement that a firing leaves unwritten because a [blank node](concepts.md#blank-nodes) or a [value node](rdf-spec/literals.md) would serve as its predicate constitutes no contradiction: the run prints no `!` line for it, records nothing, and excludes it from its count of contradictions, yet names the rule and the node in a note at its end, once in a session ([Blank Nodes](rdf-spec/blank-nodes.md#a-firing-that-would-make-one-a-predicate)).
 
 The record is a fact in the graph, and it says what a contradiction says: the set of the statements that matched, entered as **refuted** – these do not hold together. None of them is retracted; each stays asserted and keeps answering queries, and the set is the only node created.
 

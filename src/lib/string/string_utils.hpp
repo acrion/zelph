@@ -239,6 +239,15 @@ namespace zelph::string
     std::string escape_atom(const std::string& name);
     std::string unescape_atom(const std::string& body);
 
+    /// The position of the quote that closes the quoted text opened by the
+    /// quote at `open`, or npos if the text remains unclosed: the
+    /// subsequent quote that is not escaped by a backslash. This is the
+    /// mechanism used to read a rendering, which holds two kinds of quoted
+    /// text outside the identifier marks: a name written by escape_atom,
+    /// and the lexical form of a value node (literal_reference), where all
+    /// escapes begin with a backslash as well.
+    std::size_t closing_quote(std::string_view text, std::size_t open) noexcept;
+
     /// Length in bytes of the whitespace character that starts at `s[i]`, or
     /// 0 when what stands there is not whitespace.
     ///

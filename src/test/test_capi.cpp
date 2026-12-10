@@ -369,6 +369,251 @@ TEST_CASE("capi: zelph_iri_of gives the IRI of a node, and null for a node witho
     }
 }
 
+// A host program that reads RDF directly makes a value node for every
+// literal, and possesses only the C header for it. The lexical form is
+// transmitted with its length in both directions: a C string would end it at
+// its first zero byte, and two literals differing only beyond one would
+// merge into a single node.
+TEST_CASE("capi: zelph_literal finds or creates a value node, and zelph_literal_parts reads it")
+{
+    Engine engine;
+
+    const char* const xsd_string  = "http://www.w3.org/2001/XMLSchema#string";
+    const char* const lang_string = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+
+    struct Parts
+    {
+        bool        value = false;
+        std::string lexical;
+        std::string datatype;
+        std::string lang;
+        bool        tagged = false;
+    };
+    const auto parts_of = [&](const zelph_node node)
+    {
+        char*  lexical  = nullptr;
+        size_t length   = 99;
+        char*  datatype = nullptr;
+        char*  lang     = nullptr;
+        REQUIRE(zelph_literal_parts(engine, node, &lexical, &length, &datatype, &lang) == ZELPH_OK);
+
+        Parts parts;
+        parts.value = lexical != nullptr;
+        if (lexical)
+        {
+            // A single byte with value zero remains positioned after
+            // the form, regardless of what it holds.
+            CHECK(lexical[length] == '\0');
+            parts.lexical.assign(lexical, length);
+        }
+        else
+        {
+            CHECK(length == 0);
+            CHECK(datatype == nullptr);
+        }
+        if (datatype) parts.datatype = datatype;
+        parts.tagged = lang != nullptr;
+        if (lang) parts.lang = lang;
+        zelph_string_free(lexical);
+        zelph_string_free(datatype);
+        zelph_string_free(lang);
+        return parts;
+    };
+
+    zelph_node date = 0;
+    REQUIRE(zelph_literal(engine, "1952-03-11", 10, "http://www.w3.org/2001/XMLSchema#date", nullptr, &date) == ZELPH_OK);
+    REQUIRE(date != 0);
+
+    int32_t kind = -1;
+    REQUIRE(zelph_node_kind(engine, date, &kind) == ZELPH_OK);
+    CHECK(kind == ZELPH_KIND_LITERAL);
+
+    const Parts of_date = parts_of(date);
+    CHECK(of_date.value);
+    CHECK(of_date.lexical == "1952-03-11");
+    CHECK(of_date.datatype == "http://www.w3.org/2001/XMLSchema#date");
+    CHECK_FALSE(of_date.tagged);
+
+    SUBCASE("the same content is the same node, and another content another one")
+    {
+        zelph_node again = 0;
+        REQUIRE(zelph_literal(engine, "1952-03-11", 10, "http://www.w3.org/2001/XMLSchema#date", nullptr, &again) == ZELPH_OK);
+        CHECK(again == date);
+
+        // The length indicates the termination point of the form, not a
+        // zero byte: the first four bytes of that text represent the
+        // year.
+        zelph_node year = 0;
+        REQUIRE(zelph_literal(engine, "1952-03-11", 4, "http://www.w3.org/2001/XMLSchema#date", nullptr, &year) == ZELPH_OK);
+        CHECK(year != date);
+        CHECK(parts_of(year).lexical == "1952");
+
+        zelph_node as_string = 0;
+        REQUIRE(zelph_literal(engine, "1952-03-11", 10, xsd_string, nullptr, &as_string) == ZELPH_OK);
+        CHECK(as_string != date);
+    }
+
+    SUBCASE("a lexical form with a zero byte")
+    {
+        const char with_zero[] = {'a', '\0', 'b'};
+        zelph_node node        = 0;
+        REQUIRE(zelph_literal(engine, with_zero, sizeof(with_zero), xsd_string, nullptr, &node) == ZELPH_OK);
+
+        const Parts read = parts_of(node);
+        CHECK(read.lexical.size() == 3);
+        CHECK(read.lexical == std::string(with_zero, sizeof(with_zero)));
+
+        // The form that ends at the zero byte is another literal.
+        zelph_node cut = 0;
+        REQUIRE(zelph_literal(engine, with_zero, 1, xsd_string, nullptr, &cut) == ZELPH_OK);
+        CHECK(cut != node);
+        CHECK(parts_of(cut).lexical == "a");
+
+        zelph_node again = 0;
+        REQUIRE(zelph_literal(engine, with_zero, sizeof(with_zero), xsd_string, nullptr, &again) == ZELPH_OK);
+        CHECK(again == node);
+    }
+
+    SUBCASE("the empty lexical form, with a null pointer or without")
+    {
+        zelph_node empty = 0;
+        REQUIRE(zelph_literal(engine, nullptr, 0, xsd_string, nullptr, &empty) == ZELPH_OK);
+        zelph_node also_empty = 0;
+        REQUIRE(zelph_literal(engine, "ignored", 0, xsd_string, nullptr, &also_empty) == ZELPH_OK);
+        CHECK(also_empty == empty);
+
+        // An empty form remains a value nonetheless: the lexical form
+        // comes back as an empty text, while a node that is not a value
+        // node gives a null pointer.
+        const Parts read = parts_of(empty);
+        CHECK(read.value);
+        CHECK(read.lexical.empty());
+        CHECK(read.datatype == xsd_string);
+    }
+
+    SUBCASE("a language-tagged string keeps its tag in lowercase")
+    {
+        zelph_node berlin = 0;
+        REQUIRE(zelph_literal(engine, "Berlin", 6, lang_string, "DE", &berlin) == ZELPH_OK);
+        zelph_node lower = 0;
+        REQUIRE(zelph_literal(engine, "Berlin", 6, lang_string, "de", &lower) == ZELPH_OK);
+        CHECK(lower == berlin);
+
+        const Parts read = parts_of(berlin);
+        CHECK(read.lexical == "Berlin");
+        CHECK(read.datatype == lang_string);
+        CHECK(read.tagged);
+        CHECK(read.lang == "de");
+    }
+
+    SUBCASE("a node that is no value node has no parts, which is an answer")
+    {
+        const Parts of_name = parts_of(engine.node("bob"));
+        CHECK_FALSE(of_name.value);
+        CHECK_FALSE(of_name.tagged);
+        CHECK(of_name.datatype.empty());
+
+        // An id of the class for which the graph holds no value.
+        CHECK_FALSE(parts_of(0x0800000000000FFFull).value);
+    }
+
+    SUBCASE("an empty tag is no tag")
+    {
+        // A host that keeps a tag as a string passes the empty string
+        // for a literal lacking one. It refers to the node identified
+        // by a null pointer, and with rdf:langString it indicates the
+        // absence of a tag.
+        zelph_node empty = 0;
+        REQUIRE(zelph_literal(engine, "1952-03-11", 10, "http://www.w3.org/2001/XMLSchema#date", "", &empty) == ZELPH_OK);
+        CHECK(empty == date);
+        CHECK_FALSE(parts_of(empty).tagged);
+
+        zelph_node refused = 0;
+        CHECK(zelph_literal(engine, "Berlin", 6, lang_string, "", &refused) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("needs its tag") != std::string::npos);
+        CHECK(refused == 0);
+    }
+
+    SUBCASE("a content that is no literal is refused with the engine's message")
+    {
+        zelph_node node = 0;
+        CHECK(zelph_literal(engine, "v", 1, "string", nullptr, &node) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("The datatype of a literal is an absolute IRI") != std::string::npos);
+        CHECK(zelph_literal(engine, "v", 1, xsd_string, "de", &node) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("only a language-tagged string carries a tag") != std::string::npos);
+        CHECK(zelph_literal(engine, "v", 1, lang_string, nullptr, &node) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("needs its tag") != std::string::npos);
+        CHECK(zelph_literal(engine, "\xFF", 1, xsd_string, nullptr, &node) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("UTF-8") != std::string::npos);
+        CHECK(node == 0);
+    }
+
+    SUBCASE("a value node is an object and a subject, and refused as a predicate")
+    {
+        const zelph_node adams = engine.node("adams");
+        zelph_node       fact  = 0;
+        REQUIRE(zelph_fact(engine, adams, engine.node("born"), &date, 1, &fact) == ZELPH_OK);
+        REQUIRE(zelph_fact(engine, date, engine.node("birthday-of"), &adams, 1, &fact) == ZELPH_OK);
+
+        fact = 0;
+        CHECK(zelph_fact(engine, adams, date, &adams, 1, &fact) == ZELPH_RUNTIME_ERROR);
+        CHECK(std::string(zelph_last_error()).find("a value node cannot be the predicate of a statement") != std::string::npos);
+        CHECK(fact == 0);
+    }
+
+    SUBCASE("null arguments are the caller's error")
+    {
+        zelph_node node     = 0;
+        char*      lexical  = nullptr;
+        size_t     length   = 0;
+        char*      datatype = nullptr;
+        char*      lang     = nullptr;
+        CHECK(zelph_literal(nullptr, "v", 1, xsd_string, nullptr, &node) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal(engine, nullptr, 1, xsd_string, nullptr, &node) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal(engine, "v", 1, nullptr, nullptr, &node) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal(engine, "v", 1, xsd_string, nullptr, nullptr) == ZELPH_INVALID_ARGUMENT);
+        CHECK(node == 0);
+
+        CHECK(zelph_literal_parts(nullptr, date, &lexical, &length, &datatype, &lang) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal_parts(engine, 0, &lexical, &length, &datatype, &lang) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal_parts(engine, date, nullptr, &length, &datatype, &lang) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal_parts(engine, date, &lexical, nullptr, &datatype, &lang) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal_parts(engine, date, &lexical, &length, nullptr, &lang) == ZELPH_INVALID_ARGUMENT);
+        CHECK(zelph_literal_parts(engine, date, &lexical, &length, &datatype, nullptr) == ZELPH_INVALID_ARGUMENT);
+        CHECK(lexical == nullptr);
+        CHECK(datatype == nullptr);
+        CHECK(lang == nullptr);
+    }
+}
+
+// A file does not yet contain a value store, so a host that saved a network
+// with value nodes would get a file in which the statements name nodes
+// without their associated texts. This is communicated through the status and
+// the message, and no file is written.
+TEST_CASE("capi: zelph_save refuses a network that holds a value node")
+{
+    const fs::path path = fs::temp_directory_path() / "zelph_test_capi_value_node.bin";
+    fs::remove(path);
+
+    Engine engine;
+    engine.member_of("i1", "In");
+    REQUIRE(zelph_save(engine, path.string().c_str()) == ZELPH_OK);
+    REQUIRE(fs::exists(path));
+    const auto written = fs::file_size(path);
+
+    zelph_node value = 0;
+    REQUIRE(zelph_literal(engine, "v", 1, "http://www.w3.org/2001/XMLSchema#string", nullptr, &value) == ZELPH_OK);
+
+    CHECK(zelph_save(engine, path.string().c_str()) == ZELPH_RUNTIME_ERROR);
+    const std::string message = zelph_last_error();
+    CHECK(message.find("Refused to save to '" + path.string() + "': the network holds 1 value node (literals)") != std::string::npos);
+    CHECK(message.find("does not store the lexical forms, datatypes and language tags of value nodes yet") != std::string::npos);
+
+    // The file from the earlier save remains unchanged.
+    CHECK(fs::file_size(path) == written);
+    fs::remove(path);
+}
+
 // A caller traversing a graph must distinguish the nodes it encounters
 // without relying on a name: a blank node, a named node, a statement, and
 // a variable are four kinds that an id says by itself.
@@ -401,6 +646,8 @@ TEST_CASE("capi: zelph_node_kind answers the kind of a node")
     SUBCASE("the kind is read from the id, so the node does not have to exist")
     {
         CHECK(kind_of(0x0400000000000000ull) == ZELPH_KIND_BLANK);
+        CHECK(kind_of(0x0800000000000000ull) == ZELPH_KIND_LITERAL);
+        CHECK(kind_of(0x0FFFFFFFFFFFFFFFull) == ZELPH_KIND_LITERAL);
         CHECK(kind_of(0x1000000000000001ull) == ZELPH_KIND_SET_PATTERN);
         CHECK(kind_of(0x2000000000000001ull) == ZELPH_KIND_RECIPE);
         CHECK(kind_of(0x3000000000000001ull) == ZELPH_KIND_TEMPLATE);
@@ -2406,6 +2653,68 @@ TEST_CASE("capi: on another thread the node of an IRI is found only when the gra
         return status; });
     CHECK(read.status == ZELPH_OK);
     CHECK(iri == "http://example.org/known");
+}
+
+// Creating a value node performs a write on the graph, just as creating the
+// node for a name or for an IRI does. On a different thread, zelph_literal
+// therefore only looks the node up, and zelph_literal_parts, which reads,
+// answers there as well.
+TEST_CASE("capi: on another thread a value node is found only when the graph holds it")
+{
+    Engine            engine;
+    const char* const xsd_string = "http://www.w3.org/2001/XMLSchema#string";
+    zelph_node        known      = 0;
+    REQUIRE(zelph_literal(engine, "known", 5, xsd_string, nullptr, &known) == ZELPH_OK);
+
+    REQUIRE(zelph_cluster(engine, "probe") == ZELPH_OK);
+
+    zelph_node      found  = 0;
+    const OffThread lookup = off_thread([&]
+                                        { return zelph_literal(engine, "known", 5, xsd_string, nullptr, &found); });
+    CHECK(lookup.status == ZELPH_OK);
+    CHECK(found == known);
+
+    zelph_node      created = 0;
+    const OffThread refused = off_thread([&]
+                                         { return zelph_literal(engine, "unheard \"of\"", 12, xsd_string, nullptr, &created); });
+    CHECK(refused.status == ZELPH_RUNTIME_ERROR);
+    CHECK(refused.message == "zelph_literal: the graph does not hold the value node \"unheard \\\"of\\\"\"^^xsd:string, and creating one is main thread only.");
+    CHECK(created == 0);
+
+    // A datatype that no value carries yet has no node either, and none is
+    // created for it.
+    const OffThread untyped = off_thread([&]
+                                         { return zelph_literal(engine, "known", 5, "http://example.org/datatype", nullptr, &created); });
+    CHECK(untyped.status == ZELPH_RUNTIME_ERROR);
+    CHECK(untyped.message.find("and creating one is main thread only.") != std::string::npos);
+    CHECK(created == 0);
+    CHECK(cluster_size(engine, "probe") == 0);
+
+    // A content that is not a literal constitutes an error on every
+    // thread, with the message that the engine's thread gives.
+    CHECK(zelph_literal(engine, "v", 1, "string", nullptr, &created) == ZELPH_RUNTIME_ERROR);
+    const std::string on_engine_thread = zelph_last_error();
+    const OffThread   malformed        = off_thread([&]
+                                                    { return zelph_literal(engine, "v", 1, "string", nullptr, &created); });
+    CHECK(malformed.status == ZELPH_RUNTIME_ERROR);
+    CHECK(malformed.message == on_engine_thread);
+    CHECK(created == 0);
+
+    std::string     lexical;
+    const OffThread read = off_thread([&]
+                                      {
+        char*  text     = nullptr;
+        size_t length   = 0;
+        char*  datatype = nullptr;
+        char*  lang     = nullptr;
+        const int32_t status = zelph_literal_parts(engine, known, &text, &length, &datatype, &lang);
+        if (text) lexical.assign(text, length);
+        zelph_string_free(text);
+        zelph_string_free(datatype);
+        zelph_string_free(lang);
+        return status; });
+    CHECK(read.status == ZELPH_OK);
+    CHECK(lexical == "known");
 }
 
 // A host maps an IRI of Wikidata onto the item that a network built from the

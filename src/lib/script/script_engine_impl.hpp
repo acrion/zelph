@@ -507,6 +507,8 @@ namespace zelph
         static Janet janet_cfun_zelph_blank_at(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_blank_id(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_node_kind(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_literal(int32_t argc, Janet* argv);
+        static Janet janet_cfun_zelph_literal_parts(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_iri(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_iri_ref(int32_t argc, Janet* argv);
         static Janet janet_cfun_zelph_iri_of(int32_t argc, Janet* argv);

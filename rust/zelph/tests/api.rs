@@ -30,7 +30,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 
-use zelph::{Activation, Channel, Engine, ErrorKind, Kind, Node};
+use zelph::{Activation, Channel, Engine, ErrorKind, Kind, LiteralParts, Node};
 
 fn engine_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -240,6 +240,148 @@ fn no_name_of_its_own_under_the_prefix_of_the_engine() {
     assert_ne!(ge, z.resolve_in("zelph:foo", "en").unwrap());
 }
 
+// A literal is a value node, found by its content. The Rust layer must pass
+// along the lexical form as the slice it is: if converted into a C string, it
+// would be rejected due to a U+0000 within it, or would terminate there, and
+// two literals differing beyond that point would merge into a single node.
+#[test]
+fn a_literal_is_a_value_node_found_by_its_content() {
+    let _guard = engine_lock();
+    let z = silent_engine();
+
+    const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+    const XSD_DATE: &str = "http://www.w3.org/2001/XMLSchema#date";
+    const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+
+    let date = z.literal("1952-03-11", XSD_DATE, None).unwrap();
+    assert_eq!(z.kind(date).unwrap(), Kind::Literal);
+    assert_eq!(date, z.literal("1952-03-11", XSD_DATE, None).unwrap());
+    assert_ne!(date, z.literal("1952-03-11", XSD_STRING, None).unwrap());
+    assert_eq!(
+        z.literal_parts(date).unwrap(),
+        Some(LiteralParts {
+            lexical: "1952-03-11".to_string(),
+            datatype: XSD_DATE.to_string(),
+            lang: None,
+        })
+    );
+
+    // A lexical form containing U+0000, and the two forms it must not be
+    // interpreted as.
+    let with_zero = z.literal("a\0b", XSD_STRING, None).unwrap();
+    assert_ne!(with_zero, z.literal("a", XSD_STRING, None).unwrap());
+    assert_ne!(with_zero, z.literal("a\0c", XSD_STRING, None).unwrap());
+    assert_eq!(with_zero, z.literal("a\0b", XSD_STRING, None).unwrap());
+    let parts = z.literal_parts(with_zero).unwrap().expect("a value node");
+    assert_eq!(parts.lexical, "a\0b");
+    assert_eq!(parts.lexical.len(), 3);
+
+    // The empty form is a literal, and it is not "no value node".
+    let empty = z.literal("", XSD_STRING, None).unwrap();
+    assert_eq!(z.literal_parts(empty).unwrap().unwrap().lexical, "");
+
+    // A tag is kept in lowercase and belongs to a language-tagged string.
+    let berlin = z.literal("Berlin", LANG_STRING, Some("DE")).unwrap();
+    assert_eq!(berlin, z.literal("Berlin", LANG_STRING, Some("de")).unwrap());
+    assert_eq!(
+        z.literal_parts(berlin).unwrap(),
+        Some(LiteralParts {
+            lexical: "Berlin".to_string(),
+            datatype: LANG_STRING.to_string(),
+            lang: Some("de".to_string()),
+        })
+    );
+    // An empty tag is not a tag: `Some("")` refers to the node that `None`
+    // refers to, and with rdf:langString it is the tag that is missing.
+    assert_eq!(date, z.literal("1952-03-11", XSD_DATE, Some("")).unwrap());
+    assert_eq!(
+        z.literal("Berlin", LANG_STRING, Some("")).expect_err("an empty tag").kind(),
+        ErrorKind::Runtime
+    );
+
+    let err = z
+        .literal("Berlin", XSD_STRING, Some("de"))
+        .expect_err("a tag without rdf:langString");
+    assert_eq!(err.kind(), ErrorKind::Runtime);
+    assert!(err.message().contains("only a language-tagged string carries a tag"));
+    assert_eq!(
+        z.literal("Berlin", LANG_STRING, None).expect_err("no tag").kind(),
+        ErrorKind::Runtime
+    );
+    assert_eq!(
+        z.literal("v", "no iri", None).expect_err("no IRI").kind(),
+        ErrorKind::Runtime
+    );
+
+    // It carries no name, and it functions as a subject and an object just as
+    // any atom does.
+    assert_eq!(z.name(date).unwrap(), None);
+    let born = z.resolve("born").unwrap();
+    let adams = z.resolve("adams").unwrap();
+    let fact = z.fact(adams, born, &[date]).unwrap();
+    assert_eq!(z.fact_parts(fact).unwrap(), (adams, born, vec![date]));
+    let about = z.fact(date, born, &[adams]).unwrap();
+    assert_eq!(z.fact_parts(about).unwrap(), (date, born, vec![adams]));
+
+    // As a predicate it is refused.
+    let err = z.fact(adams, date, &[adams]).expect_err("a value node as a predicate");
+    assert_eq!(err.kind(), ErrorKind::Runtime);
+    assert!(err
+        .message()
+        .contains("a value node cannot be the predicate of a statement"));
+
+    // A node that is not a value node has no parts.
+    assert_eq!(z.literal_parts(adams).unwrap(), None);
+    assert_eq!(z.literal_parts(fact).unwrap(), None);
+    assert_eq!(
+        z.literal_parts(Node(0)).expect_err("0 is no node").kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // A datatype and a tag are C strings that do not contain a zero byte.
+    assert_eq!(
+        z.literal("v", "http://example.org/a\0b", None).expect_err("NUL").kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        z.literal("v", LANG_STRING, Some("d\0e")).expect_err("NUL").kind(),
+        ErrorKind::InvalidArgument
+    );
+}
+
+// A file does not yet store the texts of value nodes, so a save refuses a
+// network that holds one and states this explicitly. The refusal occurs before
+// the target is opened: a file that exists preserves its content, and once the
+// value node is gone the network is saved just like any other.
+#[test]
+fn a_network_that_holds_a_value_node_is_refused_by_save() {
+    let _guard = engine_lock();
+    let z = silent_engine();
+
+    let path = std::env::temp_dir().join("zelph_rust_value_node_save.bin");
+    std::fs::write(&path, "an earlier network").unwrap();
+
+    let holds = z.resolve("holds").unwrap();
+    let x = z.resolve("x").unwrap();
+    z.fact(x, holds, &[x]).unwrap();
+
+    // The value node is created within a cluster, which subsequently removes
+    // it via its drop.
+    z.cluster(Some("scratch")).unwrap();
+    z.literal("v", "http://www.w3.org/2001/XMLSchema#string", None).unwrap();
+    z.cluster(None).unwrap();
+
+    let err = z.save(&path).expect_err("a network with a value node");
+    assert_eq!(err.kind(), ErrorKind::Runtime);
+    assert!(err.message().contains("the network holds 1 value node (literals)"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "an earlier network");
+
+    z.drop_cluster("scratch").unwrap();
+    z.save(&path).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), b"an earlier network".to_vec());
+    let _ = std::fs::remove_file(&path);
+}
+
 // A program that walks a graph tells a blank node from a named node, a
 // statement, and a variable by asking for the kind, which the id says
 // by itself: the last three ids listed below correspond to no node that
@@ -260,6 +402,7 @@ fn the_kind_of_a_node_is_read_from_its_id() {
     assert_eq!(z.kind(fact).unwrap(), Kind::Fact);
     assert_eq!(z.kind(variable).unwrap(), Kind::Variable);
 
+    assert_eq!(z.kind(Node(0x0800_0000_0000_0000)).unwrap(), Kind::Literal);
     assert_eq!(z.kind(Node(0x1000_0000_0000_0001)).unwrap(), Kind::SetPattern);
     assert_eq!(z.kind(Node(0x2000_0000_0000_0001)).unwrap(), Kind::Recipe);
     assert_eq!(z.kind(Node(0x3000_0000_0000_0001)).unwrap(), Kind::Template);

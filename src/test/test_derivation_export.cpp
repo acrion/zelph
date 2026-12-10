@@ -535,6 +535,178 @@ TEST_CASE("run-export: a blank node is an object of its own")
         CHECK(lines[0].find("Ada") == std::string::npos); });
 }
 
+// A value node prints as its literal, enclosed in quotes and free of marks.
+// Read as the quoted name that a rendering holds in the same place, it was
+// sought as a name, found none, and turned into text with its escapes, cut
+// at the first quote inside it. It is a node and is written as an
+// independent object, using the lexical form as the store holds it rather
+// than as it is printed.
+TEST_CASE("run-export: a value node is an object of its own")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        (void)collector;
+        const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "zelph_test_export_literal.jsonl";
+        std::filesystem::remove(out);
+
+        interactive.process(".auto-run");
+        interactive.process("(X said Y) => (Y said-by X)");
+        interactive.process(R"js(%(def quote (zelph/literal "say \"hi\"\n\0" "http://www.w3.org/2001/XMLSchema#string")))js");
+        interactive.process(R"js(%(def motto (zelph/literal "Tor zur Welt" "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" "DE")))js");
+        interactive.process(R"js(%(def point (zelph/literal "Point(9.99 53.55)" "http://www.opengis.net/ont/geosparql#wktLiteral")))js");
+        interactive.process("bob said ,quote");
+        interactive.process("bob said ,motto");
+        interactive.process("bob said ,point");
+        interactive.process(".run-export " + out.string());
+
+        REQUIRE(std::filesystem::exists(out));
+        const auto lines = lines_of(out);
+        std::filesystem::remove(out);
+
+        REQUIRE(lines.size() == 3);
+
+        // The lexical form using JSON's escape sequences for the quote,
+        // the line feed, and the zero byte, the full IRI of the
+        // datatype, and null for the tag of a literal that has none.
+        const std::string quote = "{\"literal\":{\"lexical\":\"say \\\"hi\\\"\\n\\u0000\",\"datatype\":\"http://www.w3.org/2001/XMLSchema#string\",\"lang\":null}}";
+        const std::string motto = R"json({"literal":{"lexical":"Tor zur Welt","datatype":"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString","lang":"de"}})json";
+        const std::string point = R"json({"literal":{"lexical":"Point(9.99 53.55)","datatype":"http://www.opengis.net/ont/geosparql#wktLiteral","lang":null}})json";
+
+        const auto line_with = [&](const std::string& literal)
+        {
+            const auto it = std::find_if(lines.begin(), lines.end(), [&](const std::string& line)
+                                         { return line.find(literal) != std::string::npos; });
+            REQUIRE(it != lines.end());
+            return *it;
+        };
+
+        for (const std::string& literal : {quote, motto, point})
+        {
+            const std::string line = line_with(literal);
+            CHECK(line.find("\"conclusion\":[\"(\"," + literal + ",\" \",{\"names\":{\"zelph\":\"said-by\"}},\" \",{\"names\":{\"zelph\":\"bob\"}},\")\"]") != std::string::npos);
+            CHECK(line.find("\"premises\":[[\"(\",{\"names\":{\"zelph\":\"bob\"}},\" \",{\"names\":{\"zelph\":\"said\"}},\" \"," + literal + ",\")\"]]") != std::string::npos);
+            // Nothing of the printed form is left as text.
+            CHECK(line.find("^^") == std::string::npos);
+            CHECK(line.find("xsd:") == std::string::npos);
+            CHECK(line.find("\"@") == std::string::npos);
+        } });
+}
+
+// A list and a set print their members between their brackets, and a value
+// node among them reaches the export as it prints, without marks: it has to
+// become its object there just as it does elsewhere on the line. Its
+// datatype is the IRI itself, even in cases where the printed form holds an
+// escape for a guillemet, which is the method by which an IRI within angle
+// brackets writes that character.
+TEST_CASE("run-export: a value node inside a list or a set is an object, and its datatype is the IRI itself")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        (void)collector;
+        const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "zelph_test_export_literal_nested.jsonl";
+        std::filesystem::remove(out);
+
+        const std::string marked_iri = std::string("http://example.org/a\xC2\xAB") + "b\xC2\xBB";
+
+        interactive.process(".auto-run");
+        interactive.process("(X lists Y) => (Y listed-by X)");
+        interactive.process(R"js(%(def motto (zelph/literal "Tor zur Welt" "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" "de")))js");
+        interactive.process("%(def odd (zelph/literal \"g\" \"" + marked_iri + "\"))");
+        interactive.process("bob lists < ,motto x >");
+        interactive.process("bob lists { ,motto }");
+        interactive.process("bob lists ,odd");
+        interactive.process(".run-export " + out.string());
+
+        REQUIRE(std::filesystem::exists(out));
+        const auto lines = lines_of(out);
+        std::filesystem::remove(out);
+
+        CHECK(lines.size() == 3);
+
+        const std::string motto     = R"json({"literal":{"lexical":"Tor zur Welt","datatype":"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString","lang":"de"}})json";
+        const std::string odd       = "{\"literal\":{\"lexical\":\"g\",\"datatype\":\"" + marked_iri + "\",\"lang\":null}}";
+        const std::string listed_by = R"json(,{"names":{"zelph":"listed-by"}}," ",{"names":{"zelph":"bob"}},")"])json";
+
+        const auto holds = [&](const std::string& piece)
+        {
+            return std::any_of(lines.begin(), lines.end(), [&](const std::string& line)
+                               { return line.find(piece) != std::string::npos; });
+        };
+
+        // The brackets of the list and of the set are text, and the value
+        // node located between them is the object.
+        CHECK(holds("\"conclusion\":[\"(<\"," + motto + ",\" \",{\"names\":{\"zelph\":\"x\"}},\"> \"" + listed_by));
+        CHECK(holds("\"conclusion\":[\"({\"," + motto + ",\"} \"" + listed_by));
+        CHECK(holds("\"conclusion\":[\"(\"," + odd + ",\" \"" + listed_by));
+        for (const std::string& line : lines)
+        {
+            CHECK(line.find("^^") == std::string::npos);
+            CHECK(line.find("\\u00AB") == std::string::npos);
+        } });
+}
+
+// A node printed as an IRI stays in the text of a line, in the form the
+// line prints it. The export splits a rendering at the guillemets that mark
+// a name, so an IRI that holds a guillemet keeps the escape its angle
+// brackets write for that character, and the line does not split at that
+// point. The datatype of a value node differs: it has a field of its own,
+// which holds the IRI itself.
+TEST_CASE("run-export: an IRI node that holds a guillemet stays whole in the text, with its escape")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        (void)collector;
+        const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "zelph_test_export_iri_guillemet.jsonl";
+        std::filesystem::remove(out);
+
+        interactive.process(".auto-run");
+        interactive.process("(X lists Y) => (Y listed-by X)");
+        interactive.process("<http://example.org/c«d»> lists y");
+        interactive.process(".run-export " + out.string());
+
+        REQUIRE(std::filesystem::exists(out));
+        const auto lines = lines_of(out);
+        std::filesystem::remove(out);
+
+        CHECK(lines.size() == 1);
+        CHECK(any_contains(lines, R"json(,{"names":{"zelph":"listed-by"}}," <http://example.org/c\\u00ABd\\u00BB>)"])json"));
+        CHECK(any_contains(lines, R"json("premises":[["(<http://example.org/c\\u00ABd\\u00BB> ",{"names":{"zelph":"lists"}})json"));
+        CHECK_FALSE(any_contains(lines, "«"));
+        CHECK_FALSE(any_contains(lines, "»")); });
+}
+
+// Reversed: a node whose NAME is spelled like the printed form of a value
+// node is a named node, printed in quotes with its own quotes escaped, and
+// stays the reference to a named node. So does a name that holds a guillemet
+// and a quote, which is written in quotes at once and was cut at that quote.
+TEST_CASE("run-export: a name spelled like a value node stays a named node")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        (void)collector;
+        const std::filesystem::path out =
+            std::filesystem::temp_directory_path() / "zelph_test_export_literal_name.jsonl";
+        std::filesystem::remove(out);
+
+        interactive.process(".auto-run");
+        interactive.process("(X said Y) => (Y said-by X)");
+        interactive.process(R"(bob said "\"v\"^^xsd:string")");
+        interactive.process("ann said \"\xC2\xAB" "a\\\"b\xC2\xBB\"");
+        interactive.process(".run-export " + out.string());
+
+        REQUIRE(std::filesystem::exists(out));
+        const auto lines = lines_of(out);
+        std::filesystem::remove(out);
+
+        REQUIRE(lines.size() == 2);
+        CHECK(any_contains(lines, R"({"names":{"zelph":"\"v\"^^xsd:string"}})"));
+        CHECK(any_contains(lines, "{\"names\":{\"zelph\":\"\xC2\xAB" "a\\\"b\xC2\xBB\"}}"));
+        CHECK_FALSE(any_contains(lines, "\"literal\"")); });
+}
+
 // Reversed: a node whose NAME is spelled like the printed form of a blank
 // node is a named node, printed in quotes, and stays the reference to a
 // named node.

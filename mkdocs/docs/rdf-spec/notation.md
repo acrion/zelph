@@ -1,6 +1,6 @@
 # Writing and Displaying Terms
 
-An RDF term needs to be writable in a zelph script and must be printed in a form that reads back as the identical node. This page specifies both: the forms a script uses for literals, IRIs, and blank nodes, the meaning these forms mean today and therefore what changes, how each type of node is displayed, the two number constants included with the mapping, and the `turtle` block for whole documents. Of this page, the two forms of a blank node are implemented, in a script, on display, and in the export of derivations, as are IRIs: the form enclosed in angle brackets, the predeclared prefixes and `.prefix`, and the display of IRIs, also within lists and statements; all other elements are specified but not yet implemented. A sentence about the present engine says "today", and a transcript outside a box is a genuine execution of the present engine.
+An RDF term needs to be writable in a zelph script and must be printed in a form that reads back as the identical node. This page specifies both: the forms a script uses for literals, IRIs, and blank nodes, the meaning these forms mean today and therefore what changes, how each type of node is displayed, the two number constants included with the mapping, and the `turtle` block for whole documents. Of this page, the two forms of a blank node are implemented, in a script, on display, and in the export of derivations, as are IRIs: the form enclosed in angle brackets, the predeclared prefixes and `.prefix`, and the display of IRIs, also within lists and statements. The display of a value node is likewise implemented, on every line the engine prints and in the export of derivations, whereas its form in a script is not; all other elements are specified but not yet implemented. A sentence about the present engine says "today", and a transcript outside a box is a genuine execution of the present engine.
 
 ## The Forms at a Glance
 
@@ -201,13 +201,37 @@ Each node that the mapping brings into existence is printed in the form a script
 | list | `<a b c>`, with each element in its respective form |
 | negative integer, decimal number | `&-5`, `&13.05` within a term ([Numbers](numbers.md#constants)) |
 
-- **Escapes.** Within the quotation marks of a printed literal, `\\`, `\"`, `\n`, `\r`, and `\t` appear as these escape sequences, and every other control character, including U+0000, as `\u` followed by four digits. The two guillemets `«` and `»`, which the engine internally employs to mark names in its output, are written as `\u00AB` and `\u00BB`.
-- **Class before name.** A value node and a blank node are identified by their id class before any other consideration. Therefore, they never print as `??`, as an unnamed node does today, nor as the class they are an instance of, which is the manner in which today’s display shows an unnamed subject in a `~` statement. For a blank node this is implemented.
+- **Escapes.** Within the quotation marks of a printed literal, `\\`, `\"`, `\n`, `\r`, and `\t` appear as these escape sequences, and every other control character, including U+0000, as `\u` followed by four digits. The two guillemets `«` and `»`, which the engine internally employs to mark names in its output, are written as `\u00AB` and `\u00BB`. Within the angle brackets of a printed IRI, these same escapes stand for a guillemet that the IRI holds, whether for an IRI node or the datatype of a literal, and the reader of an IRI turns them back into the character; this is implemented.
+- **Class before name.** A value node and a blank node are identified by their id class before any other consideration. Therefore, they never print as `??`, as an unnamed node does today, nor as the class they are an instance of, which is the manner in which today’s display shows an unnamed subject in a `~` statement. This is implemented for both.
 - **In every language.** The forms remain independent of the session language: a node named solely in the IRI language is rendered as `<IRI>` under `.lang en` just as it is under any other.
 - **Lists whose elements begin with `<`.** A list is rendered with a space inside its brackets whenever the first element begins with `<`, the final element ends with `>`, or the first element holds a `>` before its first blank, as the quoted name `">"` does. This ensures that `< <http://example.org/a> x >` reads back correctly, and prevents the text up to such a `>` from being read back as a compact list of characters; an element that would otherwise print as one of `<`, `>`, `<=`, `>=`, or `<=>` is enclosed in quotes. This is implemented.
 - **Statements with themselves as an object.** A statement where the subject is its object is today displayed using the self-fact prefix, `:p o` for `o p o`. When the predicate is a node that prints as `<IRI>` or with a prefix, the statement is printed in full; this is implemented.
 - **A lone term waits.** A line that holds only a literal, an IRI, or a blank node serves as the start of a statement and awaits the remainder, just as a line consisting solely of a name does today. A line that holds only an IRI or a blank node already does so.
-- **Exports.** `.run-export` writes a value node as an object of its own, `{"literal": {"lexical": …, "datatype": …, "lang": …}}`. It also outputs a blank node as a standalone object, `{"blank":"068feb5243a0018d"}` using the sixteen digits of its identifier, regardless of any names associated with the node; this behaviour is implemented.
+- **Exports.** `.run-export` writes a value node as an independent object, `{"literal": {"lexical": …, "datatype": …, "lang": …}}`: the lexical form as the store holds it, with JSON escapes rather than those of the notation, the full IRI of the datatype, and the tag, which is `null` for a literal lacking a tag. It also outputs a blank node as a standalone object, `{"blank":"068feb5243a0018d"}` using the sixteen digits of its identifier, regardless of any names associated with the node. Both are implemented.
+
+The display of a value node is implemented: the form, its escape sequences, and the datatype after `^^`, in every session language, within statements, lists, and sets. A value node containing blanks in its lexical form stands in a statement without parentheses, and a list whose sole element is a value node lacking blanks prints with a space inside each bracket, ensuring it is not read back as a list of characters. No script line reads the form yet, so the session below creates its value nodes using `zelph/literal` ([Programming Interfaces](storage.md#programming-interfaces)) and puts them into statements via Janet’s unquote:
+
+```
+zelph> %(def born (zelph/literal "1952-03-11" "http://www.w3.org/2001/XMLSchema#date"))
+<zelph/node "1952-03-11"^^xsd:date>
+zelph> %(def motto (zelph/literal "Tor zur Welt" "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" "DE"))
+<zelph/node "Tor zur Welt"@de>
+zelph> %(def quoted (zelph/literal "say \"hi\"\n\0" "http://example.org/datatype"))
+<zelph/node "say \"hi\"\n\u0000"^^<http://example.org/datatype>>
+zelph> adams born ,born
+adams born "1952-03-11"^^xsd:date
+zelph> hamburg motto ,motto
+hamburg motto "Tor zur Welt"@de
+zelph> hamburg quotes ,quoted
+hamburg quotes "say \"hi\"\n\u0000"^^<http://example.org/datatype>
+zelph> hamburg P O
+Answer: hamburg motto "Tor zur Welt"@de
+Answer: hamburg quotes "say \"hi\"\n\u0000"^^<http://example.org/datatype>
+zelph> x holds < ,motto ,born >
+x holds <"Tor zur Welt"@de "1952-03-11"^^xsd:date>
+```
+
+A value node whose text the graph does not hold prints as `"??"^^??`, with the two question marks of an unnamed node where its lexical form and its datatype would stand: a form that names no datatype and reads back as nothing. It is the mark of a [partial view](storage.md#partial-views) loaded without the value section, which is not yet implemented. Today, only a program meets it, for an id of the class that it kept after the node was removed.
 
 ### Registered Displays
 

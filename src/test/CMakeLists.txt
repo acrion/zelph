@@ -118,6 +118,7 @@ add_executable(zelph_tests
     test_symbolic_integers.cpp
     test_threads.cpp
     test_topoly.cpp
+    test_value_nodes.cpp
     test_var_closure.cpp
     test_versions.cpp
     test_wikidata_constraints.cpp
@@ -223,6 +224,18 @@ function(zelph_add_check_test name script arguments expect_code)
              "-DEXPECT_OUTPUT=${ARGN}"
              -P ${CMAKE_CURRENT_SOURCE_DIR}/run_check.cmake)
 endfunction()
+
+# --- the value store before its first value ----------------------------------
+#
+# A session lacking a literal incurs no cost for the value store: it allocates
+# nothing prior to its first value, and a lookup, a count, and the emptying
+# before a load maintain this state. Only a process that counts its own
+# allocations can demonstrate this, so the store is held alone by a program
+# that replaces the global allocation functions.
+add_executable(zelph_value_store_probe value_store_dormant_probe.cpp)
+target_include_directories(zelph_value_store_probe PRIVATE ${CMAKE_SOURCE_DIR}/src/lib)
+target_link_libraries(zelph_value_store_probe PRIVATE unordered_dense::unordered_dense)
+add_test(NAME value_store_allocates_nothing_before_its_first_value COMMAND zelph_value_store_probe)
 
 # --- the instruction set the build may use -----------------------------------
 

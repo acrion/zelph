@@ -374,6 +374,9 @@ int32_t zelph_node_kind(zelph_engine* engine, const zelph_node node, int32_t* ou
     case Kind::blank:
         *out_kind = ZELPH_KIND_BLANK;
         break;
+    case Kind::literal:
+        *out_kind = ZELPH_KIND_LITERAL;
+        break;
     case Kind::fact:
         *out_kind = ZELPH_KIND_FACT;
         break;
@@ -391,6 +394,78 @@ int32_t zelph_node_kind(zelph_engine* engine, const zelph_node node, int32_t* ou
         break;
     }
     return succeed();
+}
+
+int32_t zelph_literal(zelph_engine* engine, const char* lexical, const size_t lexical_length, const char* datatype, const char* lang, zelph_node* out_node)
+{
+    if (!engine || !datatype || !out_node) return fail(ZELPH_INVALID_ARGUMENT, "engine, datatype and out_node are required");
+    if (!lexical && lexical_length != 0) return fail(ZELPH_INVALID_ARGUMENT, "lexical is null and lexical_length is not 0");
+
+    return guarded([&]
+                   {
+        // The lexical form accompanied by the length it was given in:
+        // it does not end at a zero byte.
+        const std::string_view form = lexical ? std::string_view(lexical, lexical_length) : std::string_view();
+        const std::string_view tag  = lang ? std::string_view(lang) : std::string_view();
+
+        // On a thread distinct from the engine's, the node is merely
+        // looked up, just as zelph_resolve looks up a name there:
+        // creating it is a write.
+        if (std::this_thread::get_id() != engine->owner)
+        {
+            const zelph::network::Node existing = engine->interactive.graph()->find_literal(form, datatype, tag);
+            if (existing == 0)
+                return fail(ZELPH_RUNTIME_ERROR,
+                            "zelph_literal: the graph does not hold the value node " + zelph::string::literal_reference(form, datatype, tag) + ", and creating one is main thread only.");
+            *out_node = existing;
+            return succeed();
+        }
+
+        *out_node = engine->interactive.graph()->literal(form, datatype, tag);
+        return succeed(); });
+}
+
+int32_t zelph_literal_parts(zelph_engine* engine, const zelph_node node, char** out_lexical, size_t* out_lexical_length, char** out_datatype, char** out_lang)
+{
+    if (!engine || !out_lexical || !out_lexical_length || !out_datatype || !out_lang)
+        return fail(ZELPH_INVALID_ARGUMENT, "engine, out_lexical, out_lexical_length, out_datatype and out_lang are required");
+    *out_lexical        = nullptr;
+    *out_lexical_length = 0;
+    *out_datatype       = nullptr;
+    *out_lang           = nullptr;
+    if (!node) return fail(ZELPH_INVALID_ARGUMENT, "node is 0");
+
+    return guarded([&]
+                   {
+        const auto parts = engine->interactive.graph()->literal_parts(node);
+        if (!parts) return succeed(); // a node that is not a value node is not an error, it is an answer
+
+        // Each text is followed by a single zero byte; the lexical
+        // form may hold further ones, and its length says where it
+        // ends.
+        const auto copy = [](const std::string& text) -> char*
+        {
+            char* const bytes = static_cast<char*>(std::malloc(text.size() + 1));
+            if (bytes) std::memcpy(bytes, text.c_str(), text.size() + 1);
+            return bytes;
+        };
+
+        char* const lexical  = copy(parts->lexical);
+        char* const datatype = copy(parts->datatype);
+        char* const lang     = parts->lang.empty() ? nullptr : copy(parts->lang);
+        if (!lexical || !datatype || (!lang && !parts->lang.empty()))
+        {
+            std::free(lexical);
+            std::free(datatype);
+            std::free(lang);
+            return fail(ZELPH_RUNTIME_ERROR, "out of memory");
+        }
+
+        *out_lexical        = lexical;
+        *out_lexical_length = parts->lexical.size();
+        *out_datatype       = datatype;
+        *out_lang           = lang;
+        return succeed(); });
 }
 
 int32_t zelph_fact(zelph_engine*     engine,

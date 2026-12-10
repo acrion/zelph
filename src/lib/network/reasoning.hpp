@@ -124,8 +124,8 @@ namespace zelph::network
         mutable std::optional<Node> key;
 
         // Set by ground_instance when a statement the instantiation
-        // would write features a blank node as its predicate, to that
-        // node: Zelph::fact refuses such a statement, so the
+        // would write features a blank node or a value node as its
+        // predicate, to that node: Zelph::fact refuses such a statement, so the
         // instantiation it predicts builds no instance. When multiple
         // statements would be refused, it is the node that the
         // instantiation meets first, and there the process terminates.
@@ -538,13 +538,14 @@ namespace zelph::network
         };
         const std::vector<MetContradiction>& met_contradictions() const { return _met_contradictions; }
 
-        // The pairs consisting of a rule and a blank node, for which the
-        // most recent run left a consequence unwritten because the blank
-        // node would have served as a predicate within it
+        // The pairs consisting of a rule and a blank node or a value node,
+        // for which the most recent run left a consequence unwritten
+        // because that node would have served as a predicate within it
         // (note_unwritten), each pair exactly once. Arranged in order by
-        // the rule's text and then by the blank node's id, ensuring the
-        // order depends on nothing that one run does differently from
-        // another run over the same input.
+        // the rule's text and then by the node's id, which puts the blank
+        // nodes of a rule before its value nodes, ensuring the order
+        // depends on nothing that one run does differently from another
+        // run over the same input.
         std::vector<std::pair<Node, Node>> unwritten() const;
 
         // A fact derived by a run started with `derived`, following the
@@ -935,8 +936,8 @@ namespace zelph::network
                                         Node                            rule);
 
         // A firing of `rule` resulted in a consequence remaining unwritten,
-        // as the binding made the blank node `predicate` a predicate within
-        // it: either as the predicate of the consequence itself, of a
+        // as the binding made `predicate`, a blank node or a value node,
+        // a predicate within it: either as the predicate of the consequence itself, of a
         // statement contained within it, or of a statement in the rule that
         // the consequence derives. Such a statement is none that the graph
         // can hold (Zelph::fact refuses it), and in contrast to a refusal,
@@ -1037,8 +1038,8 @@ namespace zelph::network
         // predicted by ground_instance; a variable lacking a binding remains
         // unchanged. nullopt if any component cannot be predicted.
         //
-        // `unwritable` is the blank node that the binding assigns as the
-        // predicate of the consequence, or of a statement that the
+        // `unwritable` is the blank node or value node that the binding
+        // assigns as the predicate of the consequence, or of a statement that the
         // instantiation would construct inside it, or 0: a firing leaves
         // such a consequence unwritten (note_unwritten). Among several, it
         // is the one the firing meets first: the predicate of the
@@ -1593,9 +1594,9 @@ namespace zelph::network
         // _mtx_output: kept until the next run begins and stored in no
         // other location, so a saved network holds nothing of it. One
         // entry comprising two ids for each pair of a rule and a blank
-        // node that the rule would have written as a predicate, which a
-        // graph holds only when its rules bind predicates from positions
-        // where a blank node stands.
+        // node or value node that the rule would have written as a
+        // predicate, which a graph holds only when its rules bind
+        // predicates from positions where such a node stands.
         std::set<std::pair<Node, Node>> _unwritten;
         // The pairs for which a run of this session has written its note.
         // Shared in lifetime with _nn_reported and for the same reason: a
@@ -1610,11 +1611,11 @@ namespace zelph::network
         std::set<std::pair<Node, Node>> _unwritten_reported;
         // `pairs` in the order that unwritten() gives.
         std::vector<std::pair<Node, Node>> by_rule_text(const std::set<std::pair<Node, Node>>& pairs) const;
-        // The line a run writes at its end for the pairs it names: the
-        // count, the rationale, and the first ten of them in the order
-        // given, each rule once and behind it the blank nodes of its
-        // pairs.
-        std::string unwritten_note(const std::vector<std::pair<Node, Node>>& pairs) const;
+        // The line a run writes at its end for the pairs it names whose
+        // node is of one `kind`, "blank node" or "value node": the count,
+        // the rationale, and the first ten of them in the order given,
+        // each rule once and behind it the nodes of its pairs.
+        std::string unwritten_note(const std::vector<std::pair<Node, Node>>& pairs, const std::string& kind) const;
 
         // Set for the duration of a run started with `derived`; what it
         // collects remains stored, under _mtx_output, until either

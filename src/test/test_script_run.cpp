@@ -3226,6 +3226,44 @@ TEST_CASE("zelph/blank: a Janet thread looks a blank node up, and creating one i
         CHECK(node_count(collector, interactive) == before); });
 }
 
+// Creating a value node also writes to the graph. On a Janet thread,
+// zelph/literal consequently returns the node corresponding to a literal
+// that the graph holds and refuses to generate a new one, just as
+// zelph/resolve does for a name, whereas zelph/literal-parts solely reads
+// and provides a response on every thread.
+TEST_CASE("zelph/literal: a Janet thread looks a value node up, and creating one is refused")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process(R"js(%(def known (zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string")))js");
+        interactive.process("x p ,known");
+        const std::size_t before = node_count(collector, interactive);
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/node-kind (zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string")))js"));
+        CHECK(any_output_contains(collector, "returned: literal"));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js(((zelph/literal-parts (zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string")) :lexical))js"));
+        CHECK(any_output_contains(collector, "returned: known"));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/literal "unheard-of" "http://www.w3.org/2001/XMLSchema#string"))js"));
+        CHECK(any_output_contains(collector, "refused: zelph/literal: the graph does not hold the value node \"unheard-of\"^^xsd:string, and creating one is main thread only."));
+
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/literal "Berlin" "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" "DE"))js"));
+        CHECK(any_output_contains(collector, "refused: zelph/literal: the graph does not hold the value node \"Berlin\"@de, and creating one is main thread only."));
+
+        // A content that is not a literal is refused in the words of
+        // the main thread.
+        collector.clear();
+        interactive.process(on_janet_thread(R"js((zelph/literal "v" "string"))js"));
+        CHECK(any_output_contains(collector, "refused: The datatype of a literal is an absolute IRI, and \"string\" is none"));
+
+        CHECK(node_count(collector, interactive) == before); });
+}
+
 // Creating the node for an IRI writes the graph, just as creating the node
 // for a name does, and registering a row in the namespace table or
 // declaring a prefix changes the engine. On a Janet thread, zelph/iri

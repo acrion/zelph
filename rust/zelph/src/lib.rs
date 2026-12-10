@@ -54,7 +54,9 @@
 //!   *is* the hash of its parts, so structurally identical constructs
 //!   converge to a single node in every engine, and the number assigned to a
 //!   blank node is derived from a hash of its document and either its label
-//!   or ordinal.
+//!   or ordinal. A value node, the node of a literal, takes the next number
+//!   from a counter specific to it, so a program requests it by its content
+//!   ([`Engine::literal`]).
 //! - **The engine is single-threaded, a compiled net is not.** [`Engine`] is
 //!   neither `Send` nor `Sync`; [`Net`] is both, and may be evaluated from
 //!   many threads while another trains it.
@@ -63,7 +65,7 @@ mod engine;
 mod error;
 mod net;
 
-pub use engine::{Activation, Channel, Engine, Kind};
+pub use engine::{Activation, Channel, Engine, Kind, LiteralParts};
 pub use error::{Error, ErrorKind, Result};
 pub use net::{Net, Snapshot};
 
@@ -71,9 +73,10 @@ pub use net::{Net, Snapshot};
 ///
 /// The value corresponds to the node's id: the hash of its parts for a fact,
 /// a list, or a set constant; a hash derived from its document and either
-/// its label or ordinal for a blank node; and a value from the engine's node
-/// counter for a named node, which a saved file records alongside its names
-/// (see [`Engine::resolve`]).
+/// its label or ordinal for a blank node; a sequence number for a value
+/// node, the node of a literal (see [`Engine::literal`]); and a value from
+/// the engine's node counter for a named node, which a saved file records
+/// alongside its names (see [`Engine::resolve`]).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Node(pub u64);

@@ -101,6 +101,8 @@ namespace
             return "a named node";
         case Zelph::NodeKind::blank:
             return "a blank node";
+        case Zelph::NodeKind::literal:
+            return "a value node";
         case Zelph::NodeKind::fact:
             return "a statement or a set constant";
         case Zelph::NodeKind::variable:
@@ -228,6 +230,11 @@ void Zelph::require_absolute_iri(const std::string_view iri)
 
 Node Zelph::iri(const std::string_view iri)
 {
+    return iri_node(iri, true);
+}
+
+Node Zelph::iri_node(const std::string_view iri, const bool create)
+{
     require_absolute_iri(iri);
 
     const auto                    table = table_for(iri);
@@ -242,11 +249,23 @@ Node Zelph::iri(const std::string_view iri)
     // an IRI is found.
     if (mapping.row == NamespaceTable::no_row)
     {
-        if (!within_engine_namespace(iri)) return node_of_name(std::string(iri), std::string(string::iri_language));
-        if (const Node existing = get_node(std::string(iri), std::string(string::iri_language), true)) return existing;
+        if (!within_engine_namespace(iri)) return create ? node_of_name(std::string(iri), std::string(string::iri_language)) : 0;
+        if (const Node existing = get_node(std::string(iri), std::string(string::iri_language), true)) return create ? existing : 0;
         throw std::runtime_error(reserved_iri_refusal(iri));
     }
     if (carrier == 0 && within_engine_namespace(iri) && is_reserved_name(mapping.name, mapping.language)) throw std::runtime_error(reserved_iri_refusal(iri));
+
+    if (!create)
+    {
+        // What node_of_name refuses for a name it would need to
+        // create.
+        if (carrier == 0)
+        {
+            check_node_name(std::string(mapping.name));
+            refuse_reserved_name(0, std::string(mapping.name), std::string(mapping.language));
+        }
+        return 0;
+    }
 
     const Node node = carrier != 0 ? carrier : node_of_name(std::string(mapping.name), std::string(mapping.language));
     note_mapped(table->rows()[mapping.row]);

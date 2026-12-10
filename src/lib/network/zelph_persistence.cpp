@@ -386,6 +386,7 @@ void Zelph::Impl::clear_loaded_state()
     std::unique_lock<std::shared_mutex> lock_name_node(_mtx_name_of_node);
 
     _nodes.clear();
+    clear_values();
     _absent_left   = 0;
     _absent_right  = 0;
     _load_buckets  = _nodes.bucket_count();
@@ -1341,6 +1342,16 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
 // dropped nodes, which is what keeps the result loadable.
 void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep) const
 {
+    // A file holds the nodes and their statements, and not the value store:
+    // written from a network with value nodes, it would keep their
+    // statements while discarding their lexical forms, datatypes, and tags
+    // without a single word. Such a network is refused before the target is
+    // opened, which would otherwise empty a file that already exists.
+    if (const std::size_t values = literal_count(); values != 0)
+        throw std::runtime_error("Refused to save to '" + filename + "': the network holds " + std::to_string(values) + (values == 1 ? " value node" : " value nodes")
+                                 + " (literals), and a .bin does not store the lexical forms, datatypes and language tags of value nodes yet. "
+                                   "The file would hold their statements without their texts.");
+
     const size_t chunkSize = serialization::chunk_entries;
 
     // See serialization_layout.hpp for why this is sized from the data

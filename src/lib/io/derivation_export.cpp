@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "network/zelph.hpp"
 #include "string/node_to_string.hpp"
+#include "string/string_utils.hpp"
 
 #include <cstddef>
 #include <fstream>
@@ -175,16 +176,31 @@ namespace zelph::io
                 // itself contains a guillemet -- the one case in-band
                 // marking cannot represent. Such a name is still a node
                 // reference and must not degrade into text.
+                //
+                // A value node also starts with a quote: it prints as the
+                // literal it represents, without marks (literal_reference).
+                // It is a node as well and is written as an independent
+                // object, featuring the lexical form as stored, the IRI of
+                // the datatype, and the tag, which is null for a literal
+                // that has none. Either quoted text ends at the first quote
+                // that is not escaped by a backslash.
                 if (quote != std::string::npos && (open == std::string::npos || quote < open))
                 {
-                    const std::size_t end = marked.find('"', quote + 1);
+                    const std::size_t end = string::closing_quote(marked, quote);
                     if (end == std::string::npos)
                     {
                         emit_literal(marked.substr(pos));
                         break;
                     }
                     emit_literal(marked.substr(pos, quote - pos));
-                    emit(identifier(marked.substr(quote + 1, end - quote - 1)));
+                    if (const auto literal = string::read_literal_reference(marked, quote))
+                    {
+                        emit("{\"literal\":{\"lexical\":" + json_string(literal->lexical) + ",\"datatype\":" + json_string(literal->datatype)
+                             + ",\"lang\":" + (literal->lang.empty() ? std::string("null") : json_string(literal->lang)) + "}}");
+                        pos = quote + literal->length;
+                        continue;
+                    }
+                    emit(identifier(string::unescape_atom(marked.substr(quote + 1, end - quote - 1))));
                     pos = end + 1;
                     continue;
                 }

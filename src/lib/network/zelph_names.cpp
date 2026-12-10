@@ -99,6 +99,31 @@ namespace
         return s.str();
     }
 
+    // A value node is the literal it represents, identified by its
+    // content: it carries no name, thereby avoiding conflict with an
+    // entity, a core node, or a word within a script, and it does not
+    // merge with any other node. No path that gives a name results in the
+    // merge of one, as each refuses a value node before the merge
+    // (value_name_refusal); the test stands where a merge is decided all
+    // the same.
+    std::string value_merge_refusal(const std::string& name, const zelph::network::Node holder, const std::string& lang, const zelph::network::Node value)
+    {
+        std::stringstream s;
+        s << "Requested name '" << name << "' is already used by node " << holder
+          << " in language '" << lang
+          << "'. Merging the two nodes is impossible because node " << value
+          << " is a value node, the node of a literal, and a value node merges with no other.";
+        return s.str();
+    }
+
+    std::string value_name_refusal(const std::string& name, const std::string& lang, const std::string& value)
+    {
+        std::stringstream s;
+        s << "Requested name '" << name << "' in language '" << lang << "' cannot be given to " << value
+          << ": it is a value node, the node of a literal, and a value node carries no name.";
+        return s.str();
+    }
+
     // A core node's spelling ("~", "in", "=>", ...) is not a name within any
     // single language: the parser reads it as the core node across all
     // languages unless the language gives it to a node of its own. Handing it
@@ -277,9 +302,10 @@ bool Zelph::resolve_name_conflict_locked(const Node         node,
         throw std::runtime_error(template_merge_refusal(name, conflict_node, lang, is_rule_template(from) ? from : into));
     }
 
-    if (Impl::is_blank(from) || Impl::is_blank(into))
+    if (Impl::is_blank_or_literal(from) || Impl::is_blank_or_literal(into))
     {
-        throw std::runtime_error(blank_merge_refusal(name, conflict_node, lang, Impl::is_blank(from) ? from : into));
+        const Node atom = Impl::is_blank_or_literal(from) ? from : into;
+        throw std::runtime_error(Impl::is_literal(atom) ? value_merge_refusal(name, conflict_node, lang, atom) : blank_merge_refusal(name, conflict_node, lang, atom));
     }
 
     // In whichever language the two have a common name, a node in the
@@ -405,6 +431,11 @@ void Zelph::set_name(const Node         node,
                      const bool         merge_on_conflict)
 {
     if (lang.empty()) lang = _lang;
+
+    // A value node takes no name, by whatever path one is offered: one
+    // test of the id class of the node that would get it.
+    if (Impl::is_literal(node)) throw std::runtime_error(value_name_refusal(name, lang, format(node)));
+
     if (lang == string::iri_language) check_iri_name(name, node);
     refuse_reserved_name(node, name, lang);
 
@@ -780,8 +811,11 @@ Node Zelph::set_name(const std::string& name_in_current_lang,
                     throw std::runtime_error(core_merge_refusal(name_in_current_lang, other, _lang));
                 if (is_rule_template(other) || is_rule_template(result_node))
                     throw std::runtime_error(template_merge_refusal(name_in_current_lang, other, _lang, is_rule_template(result_node) ? result_node : other));
-                if (Impl::is_blank(other) || Impl::is_blank(result_node))
-                    throw std::runtime_error(blank_merge_refusal(name_in_current_lang, other, _lang, Impl::is_blank(result_node) ? result_node : other));
+                if (Impl::is_blank_or_literal(other) || Impl::is_blank_or_literal(result_node))
+                {
+                    const Node atom = Impl::is_blank_or_literal(result_node) ? result_node : other;
+                    throw std::runtime_error(Impl::is_literal(atom) ? value_merge_refusal(name_in_current_lang, other, _lang, atom) : blank_merge_refusal(name_in_current_lang, other, _lang, atom));
+                }
             }
 
             refuse_vocabulary_locked(result_node, name_in_current_lang, _lang);
@@ -1618,6 +1652,10 @@ void Zelph::Impl::assign_label_ranked_locked(const Node node, const std::string&
 
 void Zelph::assign_label_ranked(const Node node, const std::string& label, std::string lang)
 {
+    // A label never serves as the name of a value node
+    // (value_name_refusal).
+    if (Impl::is_literal(node)) throw std::runtime_error(value_name_refusal(label, lang.empty() ? _lang : lang, format(node)));
+
     if (lang == string::iri_language) check_iri_name(label, node);
 
     if (lang.empty()) lang = _lang;

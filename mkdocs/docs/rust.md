@@ -17,7 +17,7 @@ The same line as the C ABI: the part a host application needs – resolve names 
 
 Two properties shape everything else:
 
-- **A node is a stable number.** `Node` values remain consistent across function calls and throughout a save and load cycle. A named node takes the subsequent value from the engine’s node counter, and a saved file stores this number together with its associated names, ensuring the number holds for a graph loaded from that file, rather than for an engine constructing the same graph independently. A fact, a list, or a set constant *is* the hash of its parts, so two structurally identical constructions collapse into a single node within every engine, and the number assigned to a blank node is derived from a hash of its document and either its label or its ordinal.
+- **A node is a stable number.** `Node` values remain consistent across function calls and throughout a save and load cycle. A named node takes the subsequent value from the engine’s node counter, and a saved file stores this number together with its associated names, ensuring the number holds for a graph loaded from that file, rather than for an engine constructing the same graph independently. A fact, a list, or a set constant *is* the hash of its parts, so two structurally identical constructions collapse into a single node within every engine, and the number assigned to a blank node is derived from a hash of its document and either its label or its ordinal. A value node, the node of a literal, takes the next number from a counter specific to it, so a program requests it by its content using `Engine::literal`, which takes the lexical form as the string slice it is, including a U+0000 within it.
 - **The engine is single-threaded, a compiled network is not.** `Engine` is neither `Send` nor `Sync`, and there is one per process. `Net` is both, and may be evaluated from many threads while another one trains it.
 
 ## Depending on it
@@ -43,7 +43,7 @@ fn main() {
 }
 ```
 
-A program that uses IRIs also needs zelph’s standard library at run time: the first IRI of a network imports the module `rdf` from it ([The C ABI](capi.md#lifetime-and-threading)). The library is searched in the directory that `ZELPH_STDLIB` names, then as `stdlib` beside the program’s executable, as `../share/zelph` relative to it, and in `/usr/local/share/zelph` and `/usr/share/zelph` on systems other than Windows. A binary that cargo builds has no library beside it, so it names the `stdlib` directory of the checkout through `ZELPH_STDLIB`, just as the tests of this crate do.
+A program that uses IRIs or literals also needs zelph’s standard library at run time: the first IRI of a network imports the module `rdf` from it, and the first literal asks about the IRI of its datatype ([The C ABI](capi.md#lifetime-and-threading)). The library is searched in the directory that `ZELPH_STDLIB` names, then as `stdlib` beside the program’s executable, as `../share/zelph` relative to it, and in `/usr/local/share/zelph` and `/usr/share/zelph` on systems other than Windows. A binary that cargo builds has no library beside it, so it names the `stdlib` directory of the checkout through `ZELPH_STDLIB`, just as the tests of this crate do.
 
 ## The build
 

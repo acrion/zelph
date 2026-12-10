@@ -105,8 +105,9 @@ namespace zelph::network
     };
 
     // What Zelph::fact throws when it refuses a statement due to the kind of
-    // node its predicate represents: a blank node. Every caller that reports
-    // a refusal takes it as the std::runtime_error it constitutes. The
+    // node its predicate represents: a blank node or a value node. Every
+    // caller that reports a refusal takes it as the std::runtime_error it
+    // constitutes. The
     // firing of a rule tells it apart from the other refusals, as a
     // consequence that a binding gives such a predicate remains unwritten
     // and does not constitute a contradiction (Reasoning::deduce).
@@ -242,6 +243,8 @@ namespace zelph::network
         static bool          is_value_recipe(Node a);
         static bool          is_template_id(Node a);
         static bool          is_blank(Node a);
+        static bool          is_literal(Node a);
+        static bool          is_blank_or_literal(Node a);
         static Node          bucket_term_id(Node bucket);
 
         // The three methods by which a document refers to a blank node:
@@ -283,6 +286,58 @@ namespace zelph::network
         // The same applies to an id that blank_id has given. Throws
         // std::invalid_argument for an id that is not one of a blank node.
         Node blank(Node id);
+
+        // The value node of an RDF literal, created when the graph does not
+        // yet hold it: a lexical form, the IRI of a datatype, and for a
+        // language-tagged string, its tag. Two literals refer to the same
+        // node exactly when they are the same RDF term: their lexical forms
+        // are identical byte by byte, their datatype IRIs are identical
+        // character by character, and their tags are equal after being
+        // converted to lowercase, which is the form in which a tag is kept.
+        // No other normalization occurs, so "01" and "1" under the same
+        // datatype represent distinct nodes. The lexical form is passed
+        // with its length and may hold any character, including U+0000.
+        //
+        // The datatype is the text of an absolute IRI. No node is created
+        // for it: the node of a datatype is the node of its IRI, which a
+        // statement, a rule, or iri() brings, and a value node keeps the
+        // IRI as text. A tag is given exactly for the datatype
+        // rdf:langString (ValueStore::lang_string), as RDF 1.1 defines a
+        // literal; a plain string has the datatype xsd:string.
+        //
+        // Throws std::invalid_argument when the lexical form is not UTF-8,
+        // the datatype is not an absolute IRI, the tag is malformed, or the
+        // tag is incompatible with the datatype; what iri() throws for an
+        // IRI to which it gives no node, when the datatype is such an IRI;
+        // and std::length_error when the value store has insufficient space
+        // for the literal. Any number of threads may invoke it
+        // simultaneously, just as they may call node(). The namespace table
+        // is asked about the datatype in the same manner that iri() asks it
+        // about an IRI, so on the thread that prepares the table, the first
+        // literal of a network brings the rows of the module rdf.
+        Node literal(std::string_view lexical, std::string_view datatype, std::string_view lang = {});
+
+        // The node that literal() would answer, or 0 if the graph holds
+        // none. Creates nothing, and throws whatever literal() throws
+        // when given content that is not a literal, so that a caller
+        // seeking only a node lookup refuses it in identical terms.
+        Node find_literal(std::string_view lexical, std::string_view datatype, std::string_view lang = {}) const;
+
+        // The lexical form, the datatype IRI, and the tag of a value
+        // node: what literal() was given, the tag in lowercase, and empty
+        // when no tag is present. Nothing for a node that is not a value
+        // node, or for an id of that class whose text the graph does not
+        // hold. It only reads, so any thread may ask.
+        struct LiteralParts
+        {
+            std::string lexical;
+            std::string datatype;
+            std::string lang;
+        };
+        std::optional<LiteralParts> literal_parts(Node node) const;
+
+        // The number of value nodes within the graph.
+        std::size_t literal_count() const;
 
         // The node associated with an IRI, created when the graph does not
         // yet hold it: the node to which the namespace table maps the IRI,
@@ -439,13 +494,15 @@ namespace zelph::network
         // can query it without requiring the node to exist. `named` is the
         // range of ids that the node counter numbers: named nodes, the core
         // nodes, and every other node that takes its id from the counter.
-        // `fact` is the class whose id is the hash of its parts, which
-        // holds statements and set constants. The last three classes are
-        // those of rule text.
+        // `literal` is the class of value nodes, the nodes representing RDF
+        // literals. `fact` is the class whose id is the hash of its parts,
+        // which holds statements and set constants. The last three classes
+        // are those of rule text.
         enum class NodeKind
         {
             named,
             blank,
+            literal,
             fact,
             variable,
             set_pattern,
@@ -502,6 +559,12 @@ namespace zelph::network
         // receives the node that carries the name of the row, 0 if the
         // graph holds none.
         NamespaceTable::Mapping map_through(const NamespaceTable& table, std::string_view iri, std::string& buffer, Node& carrier) const;
+
+        // iri(), which calls it with `create` set. With `create` unset, no
+        // creation occurs and no row is noted, and the answer is 0: the
+        // call then only throws whatever iri() throws for an IRI to which
+        // it gives no node.
+        Node iri_node(std::string_view iri, bool create);
 
         // find_iri(), and whether the row that applied is noted as one
         // through which a node of the network was mapped. A lookup with the

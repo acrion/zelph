@@ -300,9 +300,11 @@ void ScriptEngine::process_janet(const std::string& code, bool is_zelph_ast)
             // no text names it, and the statement is treated as one that
             // a focus on a name would produce: nothing is echoed,
             // claimed, or asked for the node, where `x says *_:b0`
-            // printed its id and `x says *foo` printed nothing.
+            // printed its id and `x says *foo` printed nothing. A value
+            // node likewise carries no name, and a focus on it is
+            // handled identically.
             network::Node n = zelph_unwrap_node(out);
-            if (network::Zelph::is_blank(n)) n = 0;
+            if (network::Zelph::is_blank_or_literal(n)) n = 0;
             if (!statement.query_created.empty()) _pImpl->_n->mark_query_operands(n, statement.query_created, statement.query_refutations);
 
             // How far the claim of a statement walks (below).

@@ -249,7 +249,7 @@ namespace zelph
     // :rule R} for every fact the negation check identified as unsupported
     // (defeated_negations), listed in the order the check lists them, and U
     // holds a {:rule R :predicate B} for each pair of a rule and a blank
-    // node where the run left a consequence unwritten
+    // node or value node where the run left a consequence unwritten
     // (Reasoning::unwritten), ordered according to that function's output:
     // what a loud run says in its note. Only Janet values are constructed at
     // this stage, so nothing can panic while a C++ container remains alive.

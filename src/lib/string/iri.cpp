@@ -275,8 +275,24 @@ std::string zelph::string::iri_reference(const std::string_view iri)
         break;
     }
 
+    // A guillemet marks a name within a line that is being rendered, and
+    // the step that removes such marks would also remove one from an IRI.
+    // It is written as its escape sequence, which read_iri_reference
+    // turns back into the character, just as the lexical form of a
+    // literal writes it (literal_reference). Wherever the two bytes of a
+    // guillemet's code point stand in UTF-8, they are that guillemet.
     std::string text = "<";
-    text += iri;
+    text.reserve(iri.size() + 2);
+    for (std::size_t at = 0; at < iri.size(); ++at)
+    {
+        const bool guillemet = iri[at] == '\xC2' && at + 1 < iri.size() && (iri[at + 1] == '\xAB' || iri[at + 1] == '\xBB');
+        if (!guillemet)
+        {
+            text += iri[at];
+            continue;
+        }
+        text += iri[++at] == '\xAB' ? "\\u00AB" : "\\u00BB";
+    }
     text += '>';
     return text;
 }

@@ -819,6 +819,65 @@ namespace zelph
         return res;
     }
 
+    // (zelph/literal lexical datatype &opt lang): the value node of an RDF
+    // literal, created when the graph does not hold it (Zelph::literal).
+    // The lexical form is taken with the length Janet holds it in, so a
+    // zero byte within it is treated as a character of the form just like
+    // any other. On a thread other than the main thread the node is merely
+    // looked up, just as zelph/resolve does when processing a name.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_literal(int32_t argc, Janet* argv)
+    {
+        janet_arity(argc, 2, 3);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/literal", argc, argv, true);
+
+        const std::string_view lexical  = janet_text(argv, 0);
+        const std::string_view datatype = janet_text(argv, 1);
+        const std::string_view lang     = argc >= 3 && !janet_checktype(argv[2], JANET_NIL) ? janet_text(argv, 2) : std::string_view();
+
+        network::Node n = 0;
+        if (std::this_thread::get_id() == s_instance->_main_thread_id)
+        {
+            n = s_instance->_n->literal(lexical, datatype, lang);
+        }
+        else
+        {
+            n = s_instance->_n->find_literal(lexical, datatype, lang);
+            if (n == 0) throw std::runtime_error("zelph/literal: the graph does not hold the value node " + string::literal_reference(lexical, datatype, lang) + ", and creating one is main thread only.");
+        }
+
+        Janet res = zelph_wrap_node(n);
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/literal", argc, argv, false, res);
+        return res;
+    }
+
+    // (zelph/literal-parts node): a struct comprising the lexical form,
+    // the datatype IRI, and the tag of a value node, or nil if the node
+    // is not a value node (Zelph::literal_parts). A literal without a
+    // tag has no :lang in the struct. It only performs reads.
+    Janet ScriptEngine::Impl::janet_cfun_zelph_literal_parts(int32_t argc, Janet* argv)
+    {
+        janet_fixarity(argc, 1);
+        if (!s_instance) return janet_wrap_nil();
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/literal-parts", argc, argv, true);
+
+        Janet res = janet_wrap_nil();
+        if (const auto parts = s_instance->_n->literal_parts(zelph_unwrap_node(argv[0])))
+        {
+            const auto text = [](const std::string& s)
+            { return janet_stringv(reinterpret_cast<const uint8_t*>(s.data()), static_cast<int32_t>(s.size())); };
+
+            JanetKV* const st = janet_struct_begin(3);
+            janet_struct_put(st, janet_ckeywordv("lexical"), text(parts->lexical));
+            janet_struct_put(st, janet_ckeywordv("datatype"), text(parts->datatype));
+            if (!parts->lang.empty()) janet_struct_put(st, janet_ckeywordv("lang"), text(parts->lang));
+            res = janet_wrap_struct(janet_struct_end(st));
+        }
+
+        if (s_instance->_log_janet_functions) s_instance->log_janet_call("zelph/literal-parts", argc, argv, false, res);
+        return res;
+    }
+
     // (zelph/node-kind node): the kind of node that the id refers
     // to, expressed as a keyword. Read from the id alone
     // (Zelph::node_kind).
@@ -838,6 +897,9 @@ namespace zelph
                 break;
             case network::Zelph::NodeKind::blank:
                 kind = "blank";
+                break;
+            case network::Zelph::NodeKind::literal:
+                kind = "literal";
                 break;
             case network::Zelph::NodeKind::fact:
                 kind = "fact";

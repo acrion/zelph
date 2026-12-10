@@ -1,6 +1,6 @@
 # Costs
 
-This page details the mapping costs in memory and time. All assertions regarding the mapping are specified behaviour: the value store, the content index, the dense array of value nodes, the expanders, the requests, and the import parameters have not yet been implemented. Its measurements pertain to today’s engine, the release build of commit `0124979`; when a specified structure comprises ordinary facts – an expansion, a full value, a check – it was assembled manually and measured. Each figure on the page says whether it is measured or computed, and on what foundation it is based; a figure for which no basis could be established is not included on the page.
+This page details the mapping costs in memory and time. Of the mapping components, the value store and the content index are implemented, and the cost of a value node today is measured ([Value Nodes](#value-nodes)). The dense array of value nodes, the expanders, the requests, and the import parameters have not yet been implemented, and all claims regarding them are specified behaviour. The remaining measurements pertain to the engine before the introduction of value nodes, specifically the release build from commit `0124979`; when a specified structure consists of ordinary facts – an expansion, a full value, a check – it was assembled manually and measured. Each figure on the page says whether it is measured or computed, and on what foundation it is based; a figure for which no basis could be established is not included on the page.
 
 The full Wikidata network contains nearly a billion nodes and demands greater RAM than any other publicly available network ([Binary Data Files](../binaries.md#available-files)), thus memory constraints take precedence over time. That is why [D2](decisions.md#d2) makes every expansion a request, why [D12](decisions.md#d12) leaves descriptions and aliases out of the default import, and why value nodes are specified outside the node map.
 
@@ -41,7 +41,7 @@ The bucket array doubles when the entries exceed 0.8 times the buckets. At 2^31 
 
 The node map cannot grow past 2^32 = 4,294,967,296 entries: ankerl’s standard bucket indexes its entry using 32 bits. At 2^32 buckets, every bucket is utilized, so starting from 3,435,973,888 entries, the load exceeds 0.8 and increases toward 1.0, and entry 4,294,967,297 throws `std::overflow_error` (computed from `unordered_dense.h`).
 
-A node that never enters the node map incurs no cost with respect to the step. Value nodes are specified to live in a dense array of their own (next section); every other kind of node is stored in the map.
+A node that never enters the node map incurs no cost with respect to the step. Value nodes are specified to live in a dense array of their own (next section); every other kind of node is stored in the map. This array is not yet implemented, so today a value node has an entry in the map just like every other node and counts towards the step.
 
 ### One Node of Each Kind
 
@@ -57,12 +57,13 @@ The cost of one additional node (measured unless marked computed). Beneath the s
 | Fact written via `fact()`, in the session that performs the write | 236-262 B; 361-383 B with fact-path stores enabled | 100,000 and a million facts; loaded from the saved file, the 132-178 B above |
 | Node derived by `cmp`, in the run that derives it | 403-421 B (decimal), 330-340 B (binary) | 191,974 and 133,040 nodes derived from 20,000 and 5,000 comparisons |
 | Value node, as specified | 70.4 B + its text | computed in the next section |
+| Value node, today, with its adjacency in the node map | 85-101 B + its text | 200,000 to 2 million values with texts of 8 to 100 bytes, written during the session; measured in the next section |
 
 A graph comprising N facts over fresh names, introducing two new names per fact, grows by 773.6 B per fact between N = 100,000 and N = 1,000,000 when the stores are active, and by 647.9 B when they are inactive (measured; 871.6 B and 729.4 B with the allocator’s default).
 
 ## Value Nodes
 
-A value node is specified to consist of the components listed below, none of which is a name or a fact ([Literals as Value Nodes](literals.md)); their sizes are computed.
+A value node is specified to consist of the components listed below, none of which is a name or a fact ([Literals as Value Nodes](literals.md)); their sizes are computed. The record, the text, and the content index are implemented as the table specifies. The dense array for the adjacency is not: today a value node has an entry in the node map, which is the case named in the basis of the last row.
 
 | Part | Bytes | Basis |
 | --- | --- | --- |
@@ -72,9 +73,22 @@ A value node is specified to consist of the components listed below, none of whi
 | Adjacency | 32 B | two adjacency sets in a dense array indexed by the sequence number, no key, no bucket; a node map entry would instead take 40 B and a bucket share, averaging 54.4 B |
 | **Together** | **70.4 B + text** | 92.8 B + text with a node-map entry |
 
+**Measured, with the adjacency in the node map.** On 9 December 2026, with the build that implements the value nodes, a script created N value nodes of `xsd:string` via `zelph/literal`, each bearing a distinct text of the given length, and read the resident size before and after, with freed memory returned immediately and on the efficiency cores, as the memory figures of this page are taken:
+
+| Values | Text | Bytes per value node | Without its text |
+| ---: | ---: | ---: | ---: |
+| 200,000 | 8 B | 93.3 B | 85.3 B |
+| 1,000,000 | 8 B | 108.6 B | 100.6 B |
+| 2,000,000 | 8 B | 105.7 B | 97.7 B |
+| 1,000,000 | 36 B | 134.6 B | 98.6 B |
+| 1,000,000 | 62 B | 161.1 B | 99.1 B |
+| 1,000,000 | 100 B | 199.4 B | 99.4 B |
+
+A value node incurs a cost of 85-101 B along with its text, the text byte for byte. The measured figures agree with the computation when the bucket arrays are taken at their actual sizes: the node map and the content index each hold a power of two of buckets, 2^21 for a million entries, amounting to 16.8 B per entry in either case, with the average across a doubling cycle being 14.4 B, so a million values total 16 + 8 + 16.8 + 40 + 16.8 = 97.6 B, and 200,000 values, with 2^18 buckets, amount to 85.0 B (computed). A language-tagged string costs the same, 107.0 B at a million values with a text of 8 bytes: its tag is an index within the record. Named nodes measured by the same script in the same build cost 201.9 B with a name of 8 bytes and 311.5 B with one of 100 bytes at a million names, thus a value node consumes roughly half the memory of a named node with a short text and less than two thirds with a long one. A fact whose object is a fresh value node and whose subject is a fresh named node grows the session by 674.5 B, compared to 757.7 B when the object is a named node (a million facts, fact-path stores active; measured). A value node that is removed gives back its entries in the node map and in the content index, and leaves behind a dead record of 16 B and the bytes of its text in the store until a load or `.new` replaces it (computed).
+
 The dense array prevents values from entering the node map, ensuring that no number of values can trigger the step or the cap. All descriptions across all languages would bring 0.06-0.17 billion distinct values (see [Labels and languages](#labels-and-languages)); within the node map, they would take the network from 4.11-4.33 billion entries to 4.17-4.51 billion, past the cap at the upper count (computed).
 
-The requirement for a value’s text to be stored once and in a compact form – neither as a name nor as a structure composed of facts – avoids both drawbacks. As a name, a value with up to 15 characters would incur a cost of 202–225 B rather than roughly 85 B, a 100-character value would consume 316–319 B instead of approximately 170 B (measured names versus the computed value node), and it would collide with any entity sharing the same spelling. As a character list, a text of n characters may require up to n cons cells, each a fact of 132–178 B: a 10-character text could occupy up to 1.3–1.8 KB, fewer when lists share cells (computed). [D5](decisions.md#d5)’s character list thus exists solely upon request.
+The requirement for a value’s text to be stored once and in a compact form – neither as a name nor as a structure composed of facts – avoids both drawbacks. As a name, a value with up to 15 characters would incur a cost of 202–225 B rather than roughly 85 B, a 100-character value would consume 316–319 B instead of approximately 170 B (measured names versus the computed value node; today’s value node, measured above, takes 109 B and 199 B), and it would collide with any entity sharing the same spelling. As a character list, a text of n characters may require up to n cons cells, each a fact of 132–178 B: a 10-character text could occupy up to 1.3–1.8 KB, fewer when lists share cells (computed). [D5](decisions.md#d5)’s character list thus exists solely upon request.
 
 ## Expansion on Request
 

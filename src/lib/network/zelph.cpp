@@ -892,6 +892,7 @@ Zelph::NodeKind Zelph::node_kind(const Node a)
     if (Network::is_template_id(a)) return NodeKind::rule_template;
     if (Network::is_value_set_pattern(a)) return NodeKind::set_pattern;
     if (Network::is_blank(a)) return NodeKind::blank;
+    if (Network::is_literal(a)) return NodeKind::literal;
     return NodeKind::named;
 }
 
@@ -1100,9 +1101,9 @@ Node Zelph::fact(const Node subject, const Node predicate, const adjacency_set& 
     // atoms wherever that predicate is involved; conditions over any other
     // predicate keep reading a statement via its own node. A pattern carries
     // variables and states nothing, hence it does not count. Neither does a
-    // statement whose predicate is a blank node: it is refused below, and
-    // the mark would remain as the sole thing it wrote.
-    if (objects.size() > 1 && !Impl::is_blank(predicate) && !_pImpl->wider_predicate_marked(predicate)
+    // statement whose predicate is a blank node or a value node: it is
+    // refused below, and the mark would remain as the sole thing it wrote.
+    if (objects.size() > 1 && !Impl::is_blank_or_literal(predicate) && !_pImpl->wider_predicate_marked(predicate)
         && !Impl::is_var(subject) && !var_in_closure(subject) && !Impl::is_var(predicate) && !var_in_closure(predicate)
         && std::none_of(objects.begin(), objects.end(), [this](const Node o)
                         { return Impl::is_var(o) || var_in_closure(o); }))
@@ -1139,10 +1140,16 @@ Node Zelph::fact(const Node subject, const Node predicate, const adjacency_set& 
         // concerning it, and no statement is read through it as a
         // relation: a statement having a blank node as its predicate is
         // refused before anything is written, the declaration of the
-        // predicate included. Ordinary data pays one test of the
-        // predicate's id class for it.
-        if (Impl::is_blank(predicate))
-            throw predicate_error("fact(): " + format(predicate) + " is a blank node, and a blank node cannot be the predicate of a statement.", predicate);
+        // predicate included. Likewise, a statement with a value node as
+        // its predicate is refused: a literal relates nothing, and in RDF
+        // a predicate is an IRI. Ordinary data pays one test of the
+        // predicate's id class for both.
+        if (Impl::is_blank_or_literal(predicate))
+        {
+            if (Impl::is_blank(predicate))
+                throw predicate_error("fact(): " + format(predicate) + " is a blank node, and a blank node cannot be the predicate of a statement.", predicate);
+            throw predicate_error("fact(): " + format(predicate) + " is a value node, the node of a literal, and a value node cannot be the predicate of a statement.", predicate);
+        }
 
         if (objects.count(predicate) == 1)
         {

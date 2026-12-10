@@ -36,6 +36,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -125,6 +126,191 @@ zelph::network::Node zelph::string::blank_id_of_digits(const std::string_view di
         id = (id << 4) | static_cast<network::Node>(value);
     }
     return network::Zelph::is_blank(id) ? id : 0;
+}
+
+std::string zelph::string::literal_reference(const std::string_view lexical, const std::string_view datatype, const std::string_view lang)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+
+    std::string text = "\"";
+    text.reserve(lexical.size() + datatype.size() + lang.size() + 6);
+    for (std::size_t at = 0; at < lexical.size();)
+    {
+        const std::size_t from = at;
+        const char32_t    c    = turtle::next_code_point(lexical, at);
+        if (c == char32_t{0xFFFFFFFF})
+        {
+            // No stored lexical form holds such a byte (Zelph::literal).
+            text += lexical[from];
+            at = from + 1;
+            continue;
+        }
+
+        switch (c)
+        {
+        case U'\\':
+            text += "\\\\";
+            break;
+        case U'"':
+            text += "\\\"";
+            break;
+        case U'\n':
+            text += "\\n";
+            break;
+        case U'\r':
+            text += "\\r";
+            break;
+        case U'\t':
+            text += "\\t";
+            break;
+        default:
+            if (c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xAB || c == 0xBB)
+            {
+                text += "\\u00";
+                text += digits[(c >> 4) & 0xF];
+                text += digits[c & 0xF];
+            }
+            else
+            {
+                text.append(lexical, from, at - from);
+            }
+        }
+    }
+    text += '"';
+
+    if (!lang.empty())
+    {
+        // In lowercase, as a value node keeps its tag: a caller that names
+        // a literal the graph does not hold gives the tag as it got it.
+        text += '@';
+        for (const char c : lang)
+            text += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    else
+    {
+        text += "^^";
+        text += iri_reference(datatype);
+    }
+    return text;
+}
+
+std::string zelph::string::textless_literal_reference()
+{
+    return "\"??\"^^??";
+}
+
+std::optional<LiteralReference> zelph::string::read_literal_reference(const std::string_view text, const std::size_t at)
+{
+    if (at >= text.size() || text[at] != '"') return std::nullopt;
+    const std::size_t close = closing_quote(text, at);
+    if (close == std::string_view::npos) return std::nullopt;
+
+    LiteralReference literal;
+    for (std::size_t i = at + 1; i < close; ++i)
+    {
+        if (text[i] != '\\')
+        {
+            literal.lexical += text[i];
+            continue;
+        }
+
+        // closing_quote has processed every backslash along with the byte
+        // that follows it.
+        switch (text[++i])
+        {
+        case 'n':
+            literal.lexical += '\n';
+            break;
+        case 'r':
+            literal.lexical += '\r';
+            break;
+        case 't':
+            literal.lexical += '\t';
+            break;
+        case '\\':
+        case '"':
+            literal.lexical += text[i];
+            break;
+        case 'u':
+        {
+            if (close - i <= 4) return std::nullopt;
+            char32_t code = 0;
+            for (std::size_t digit = 1; digit <= 4; ++digit)
+            {
+                const char c     = text[i + digit];
+                const int  value = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                                              : c >= 'a' && c <= 'f'     ? c - 'a' + 10
+                                                                                         : -1;
+                if (value < 0) return std::nullopt;
+                code = (code << 4) | static_cast<char32_t>(value);
+            }
+            if (code >= 0xD800 && code <= 0xDFFF) return std::nullopt;
+            utf8::append(literal.lexical, code);
+            i += 4;
+            break;
+        }
+        default:
+            return std::nullopt;
+        }
+    }
+
+    std::size_t end = close + 1;
+    if (end < text.size() && text[end] == '@')
+    {
+        const std::size_t tag = ++end;
+        while (end < text.size() && ((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= '0' && text[end] <= '9') || text[end] == '-'))
+            ++end;
+        if (end == tag) return std::nullopt;
+        literal.lang     = text.substr(tag, end - tag);
+        literal.datatype = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+    }
+    else if (text.substr(end, 2) == "^^")
+    {
+        end += 2;
+        if (end < text.size() && text[end] == '<')
+        {
+            const std::size_t bracket = text.find('>', end);
+            if (bracket == std::string_view::npos) return std::nullopt;
+
+            // Within the brackets, an IRI stands as iri_reference writes
+            // it, with an escape for every guillemet it holds.
+            try
+            {
+                literal.datatype = read_iri_reference(text.substr(end + 1, bracket - end - 1));
+            }
+            catch (const std::runtime_error&)
+            {
+                return std::nullopt;
+            }
+            end = bracket + 1;
+        }
+        else
+        {
+            // A prefixed name, which iri_reference outputs solely when it
+            // prints bare: it terminates just before the first character
+            // that ends a bare name.
+            const std::size_t name = end;
+            while (end < text.size() && static_cast<unsigned char>(text[end]) > ' ' && std::string_view("<>(){}*,\"").find(text[end]) == std::string_view::npos)
+                ++end;
+
+            const std::string_view token = text.substr(name, end - name);
+            const std::size_t      colon = token.find(':');
+            for (const PredeclaredPrefix& declared : predeclared_prefixes)
+                if (colon != std::string_view::npos && token.substr(0, colon) == declared.prefix && declared.prefix != "zelph")
+                {
+                    literal.datatype = declared.iri;
+                    literal.datatype += token.substr(colon + 1);
+                }
+        }
+        if (!is_absolute_iri(literal.datatype)) return std::nullopt;
+    }
+    else
+    {
+        return std::nullopt;
+    }
+
+    literal.length = end - at;
+    return literal;
 }
 
 BlankToken zelph::string::read_blank_token(const std::string_view token)
@@ -513,9 +699,23 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
     // not stored, and the identifier is the form that reads back as this
     // node. Neither a name nor a variable, it carries no identifier marks,
     // under which the leading underscore would enclose it in quotes.
-    if (network::Zelph::is_blank(resolved))
+    //
+    // A value node prints as the literal it stands for, read from the
+    // value store, likewise before any name and without any marks. The
+    // form defines its own boundaries, regardless of the whitespace its
+    // lexical form holds, so no surrounding statement adds parentheses.
+    // Both are identified by a single test of the id class.
+    if (network::Zelph::is_blank_or_literal(resolved))
     {
-        result = blank_reference(resolved);
+        if (network::Zelph::is_blank(resolved))
+        {
+            result = blank_reference(resolved);
+            return;
+        }
+
+        const auto parts    = z->literal_parts(resolved);
+        result              = parts ? literal_reference(parts->lexical, parts->datatype, parts->lang) : textless_literal_reference();
+        ctx->self_delimited = true;
         return;
     }
 
@@ -790,12 +990,15 @@ void zelph::string::node_to_string(const network::Zelph* const z, std::string& r
                         string::node_to_string(z, elem_str, lang, e, max_objects, variables, resolved, child_history);
 
                         // Wrap in parentheses if it's a composite expression (not a simple name).
+                        // A value node is neither: a blank within its rendering is part of its
+                        // lexical form.
                         if (!elem_str.empty()
                             && elem_str.find(' ') != std::string::npos
                             && elem_str.front() != '('
                             && elem_str.front() != '<'
                             && elem_str.front() != '{'
-                            && !elem_str.starts_with("@{"))
+                            && !elem_str.starts_with("@{")
+                            && !network::Zelph::is_literal(resolve_var(e)))
                         {
                             network::Node eff_e = resolve_var(e);
                             // The rendering is marked, so the name it is

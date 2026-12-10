@@ -971,7 +971,7 @@ std::optional<Reasoning::ConsequenceParts> Reasoning::predict_consequence(const 
     // The predicate of the consequence itself, which deduce examines
     // before instantiating anything, or that of a statement within it,
     // which the walks above met.
-    parts.unwritable = Zelph::Impl::is_blank(parts.relation) ? parts.relation : recipe.unwritable;
+    parts.unwritable = Zelph::Impl::is_blank_or_literal(parts.relation) ? parts.relation : recipe.unwritable;
     return parts;
 }
 
@@ -1376,18 +1376,18 @@ void Reasoning::deduce(const Variables& variables, const Node parent, const int 
             continue;
         }
 
-        // A binding that assigns a blank node as the predicate in the
-        // consequence: the statement is not among those the graph can hold,
-        // and it is left unwritten before anything of it is built. The
-        // firing proceeds with its other consequences, and the run says at
-        // its conclusion what was omitted (note_unwritten). Only a variable
-        // may represent a blank node in this context, as no rule holds one
-        // as a predicate.
-        if (Zelph::Impl::is_blank(rel))
+        // A binding that assigns a blank node or a value node as the
+        // predicate in the consequence: the statement is not among those
+        // the graph can hold, and it is left unwritten before anything of
+        // it is built. The firing proceeds with its other consequences, and
+        // the run says at its conclusion what was omitted (note_unwritten).
+        // Only a variable may represent such a node in this context, as no
+        // rule holds one as a predicate.
+        if (Zelph::Impl::is_blank_or_literal(rel))
         {
             note_unwritten(ctx.rule, rel);
             if (should_log(depth))
-                log(depth, "deduce", "SKIP: " + format(deduction) + " would have the blank node " + format(rel) + " as its predicate");
+                log(depth, "deduce", "SKIP: " + format(deduction) + " would have the " + (Zelph::Impl::is_blank(rel) ? "blank node " : "value node ") + format(rel) + " as its predicate");
             continue;
         }
 
@@ -1411,7 +1411,7 @@ void Reasoning::deduce(const Variables& variables, const Node parent, const int 
         bool          holds      = false; // the instance was there already, as a fact that holds
         Node          conclusion = 0;
         Node          claimed    = 0; // the claimed fact a derived marking met
-        Node          unwritten  = 0; // the blank node that would have served as a predicate inside the consequence
+        Node          unwritten  = 0; // the blank node or value node that would have served as a predicate inside the consequence
         std::string   refusal;
         // A derived RULE is not a statement ABOUT anything, so the focus
         // filter has no subject to match it against -- and suppressing the
@@ -1431,9 +1431,9 @@ void Reasoning::deduce(const Variables& variables, const Node parent, const int 
             // cannot open does not constitute a refusal and stops the run
             // (ConstructionScratch).
             //
-            // A rule where the binding makes a blank node a predicate is not
-            // refused but left unwritten, just as a statement of that shape
-            // is (note_unwritten).
+            // A rule where the binding makes a blank node or a value node a
+            // predicate is not refused but left unwritten, just as a
+            // statement of that shape is (note_unwritten).
             try
             {
                 d = rebuild_rule(deduction, augmented, depth, parent, created);
@@ -1555,11 +1555,11 @@ void Reasoning::deduce(const Variables& variables, const Node parent, const int 
             // it.
             //
             // A consequence containing a statement whose predicate is a
-            // blank node, as provided by the binding, does not constitute a
-            // refusal: the consequence remains unwritten, just like one
-            // whose own predicate is a blank node (above), and whatever the
-            // instantiation built before encountering the statement is
-            // discarded along with the scratch.
+            // blank node or a value node, as provided by the binding, does
+            // not constitute a refusal: the consequence remains unwritten,
+            // just like one whose own predicate is such a node (above), and
+            // whatever the instantiation built before encountering the
+            // statement is discarded along with the scratch.
             const auto instantiate = [&](const Node pattern, const Place& place) -> Node
             {
                 try
@@ -1922,7 +1922,7 @@ void Reasoning::deduce(const Variables& variables, const Node parent, const int 
         {
             note_unwritten(ctx.rule, unwritten);
             if (should_log(depth))
-                log(depth, "deduce", "SKIP: " + format(deduction) + " would hold a statement with the blank node " + format(unwritten) + " as its predicate");
+                log(depth, "deduce", "SKIP: " + format(deduction) + " would hold a statement with the " + (Zelph::Impl::is_blank(unwritten) ? "blank node " : "value node ") + format(unwritten) + " as its predicate");
             continue;
         }
 
@@ -2054,12 +2054,12 @@ bool Reasoning::consequences_already_exist(
     const int                       depth,
     const Node                      rule)
 {
-    // Whether the binding holds a blank node at all: only in that case can
-    // it make one the predicate of a statement nested within a
-    // consequence, and only then is a consequence that nests something
-    // predicted for it below.
+    // Whether the binding holds a blank node or a value node at all: only
+    // in that case can it make one the predicate of a statement nested
+    // within a consequence, and only then is a consequence that nests
+    // something predicted for it below.
     const bool binds_blank = std::any_of(condition_bindings.begin(), condition_bindings.end(), [](const auto& binding)
-                                         { return Zelph::Impl::is_blank(binding.second); });
+                                         { return Zelph::Impl::is_blank_or_literal(binding.second); });
 
     std::vector<Node> consequences;
     for (Node deduction : deductions)
@@ -2099,13 +2099,13 @@ bool Reasoning::consequences_already_exist(
         // (predicate_never_an_object), and the prediction is generated
         // exclusively in cases where the binding fails to provide an answer.
         //
-        // A consequence where the binding makes a blank node a predicate is
-        // never written either, whether that predicate belongs to the
-        // consequence itself or to a statement within it: deduce leaves it
-        // unwritten, and it is regarded as present for the same reason. It is
-        // noted here as well as there, since a firing that this check ends
-        // does not reach the consequence: `(X p Y) => (Z Y X)` would
-        // otherwise convey nothing regarding a Y that is a blank node.
+        // A consequence where the binding makes a blank node or a value node
+        // a predicate is never written either, whether that predicate belongs
+        // to the consequence itself or to a statement within it: deduce
+        // leaves it unwritten, and it is regarded as present for the same
+        // reason. It is noted here as well as there, since a firing that this
+        // check ends does not reach the consequence: `(X p Y) => (Z Y X)`
+        // would otherwise convey nothing regarding a Y that is such a node.
         if (predicted)
             if (const auto parts = predict_consequence(deduction, condition_bindings, depth, parent); parts)
             {

@@ -438,15 +438,15 @@ std::vector<std::pair<Node, Node>> Reasoning::by_rule_text(const std::set<std::p
     return ordered;
 }
 
-std::string Reasoning::unwritten_note(const std::vector<std::pair<Node, Node>>& pairs) const
+std::string Reasoning::unwritten_note(const std::vector<std::pair<Node, Node>>& pairs, const std::string& kind) const
 {
     constexpr std::size_t shown = 10;
 
-    std::string note = "Note: statements whose predicate would be a blank node were not written, for " + std::to_string(pairs.size())
-                     + (pairs.size() == 1 ? " pair" : " pairs") + " of rule and blank node: ";
+    std::string note = "Note: statements whose predicate would be a " + kind + " were not written, for " + std::to_string(pairs.size())
+                     + (pairs.size() == 1 ? " pair" : " pairs") + " of rule and " + kind + ": ";
     for (std::size_t i = 0; i < pairs.size() && i < shown; ++i)
     {
-        // A rule stands once, followed by its blank nodes: the pairs
+        // A rule stands once, followed by its nodes: the pairs
         // belonging to one rule are grouped together (by_rule_text), and
         // its text, repeated for each, filled the line with a single rule
         // replicated ten times.
@@ -1013,24 +1013,27 @@ void Reasoning::run(const bool print_deductions, const bool export_derivations, 
         out("Note: " + count + (_skipped == 1 ? " deduction was hidden." : " deductions were hidden."), true);
     }
 
-    // What the run left unwritten because a blank node would have been a
-    // predicate (note_unwritten): nothing else says that a rule fired
-    // there, so the line gets written by every run that prints, including
-    // an auto-run and whatever .deductions shows, since it is a warning
-    // and not a deduction. It names the pairs that no run in the session
-    // has named so far and is omitted when there are none, as each pass
-    // through the graph meets the same pairs again (_unwritten_reported).
-    // A finding, because the first pass of a `?` line drops every other
-    // line: if written there as a plain line, the pairs would be counted
-    // as named without having been read. A quiet run hands its pairs to
-    // its caller instead (unwritten) and names none.
+    // What the run left unwritten because a blank node or a value node would have been a predicate
+    // (note_unwritten): nothing else says that a rule fired there, so the line gets written by every run
+    // that prints, including an auto-run and whatever .deductions shows, since it is a warning and not a
+    // deduction. Each kind of node's pairs receives its own line, with blank node pairs appearing first. It
+    // names the pairs that no run in the session has named so far and is omitted when there are none, as
+    // each pass through the graph meets the same pairs again (_unwritten_reported). A finding, because the
+    // first pass of a `?` line drops every other line: if written there as a plain line, the pairs would be
+    // counted as named without having been read. A quiet run hands its pairs to its caller instead
+    // (unwritten) and names none.
     if (!_unwritten.empty() && !_quiet)
     {
         std::set<std::pair<Node, Node>> fresh;
         std::set_difference(_unwritten.begin(), _unwritten.end(), _unwritten_reported.begin(), _unwritten_reported.end(), std::inserter(fresh, fresh.end()));
         if (!fresh.empty())
         {
-            out_finding(unwritten_note(by_rule_text(fresh)), true);
+            std::vector<std::pair<Node, Node>> blank_nodes;
+            std::vector<std::pair<Node, Node>> value_nodes;
+            for (const auto& pair : by_rule_text(fresh))
+                (Zelph::Impl::is_literal(pair.second) ? value_nodes : blank_nodes).push_back(pair);
+            if (!blank_nodes.empty()) out_finding(unwritten_note(blank_nodes, "blank node"), true);
+            if (!value_nodes.empty()) out_finding(unwritten_note(value_nodes, "value node"), true);
             _unwritten_reported.insert(fresh.begin(), fresh.end());
         }
     }
@@ -3060,14 +3063,14 @@ Node zelph::network::ground_instance(const Zelph* z, const Node pattern, const V
     history.pop_back();
 
     // The statement instantiate_fact would hand to Zelph::fact at this
-    // location features a blank node as its predicate, which only a
-    // binding can make it. fact() refuses that statement, so there is
+    // location features a blank node or a value node as its predicate,
+    // which only a binding can make it. fact() refuses that statement, so there is
     // no instance to predict, and the prediction says which node it
     // was. It says the one instantiate_fact meets first: that function
     // builds a statement after its parts, so a statement within this one
     // is refused before this one is, and the first refusal ends the
     // instantiation.
-    if (recipe != nullptr && recipe->unwritable == 0 && Zelph::Impl::is_blank(predicate)) recipe->unwritable = predicate;
+    if (recipe != nullptr && recipe->unwritable == 0 && Zelph::Impl::is_blank_or_literal(predicate)) recipe->unwritable = predicate;
     if (!ground) return 0;
     if (keep_variables && !changed) return pattern; // what instantiate_fact returns unaltered
 

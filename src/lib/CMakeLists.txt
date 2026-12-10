@@ -458,6 +458,7 @@ add_library(zelph_lib ${ZELPH_LIB_TYPE}
     network/namespace_table.cpp
     network/namespace_table.hpp
     network/network.hpp
+    network/value_store.hpp
     network/neural.cpp
     network/neural.hpp
     network/numeric_order.cpp
@@ -487,6 +488,7 @@ add_library(zelph_lib ${ZELPH_LIB_TYPE}
     network/zelph_impl.hpp
     network/zelph_index.cpp
     network/zelph_iri.cpp
+    network/zelph_literal.cpp
     network/zelph_persistence.cpp
 
     platform/platform_utils.cpp

@@ -202,6 +202,38 @@ TEST_CASE("iri display: an IRI whose local name would not read back behind a pre
     }
 }
 
+// A guillemet marks a name inside a line being rendered, and the step that
+// takes the marks away also took one out of an IRI: the line then showed an
+// IRI lacking the character, which reads back as the node associated with a
+// different IRI. Within its angle brackets, an IRI writes a guillemet as
+// the escape that the reader of an IRI turns back into it.
+TEST_CASE("iri display: an IRI that holds a guillemet prints it as an escape and reads back as its node")
+{
+    for (const std::string lang : {"zelph", "en"})
+    {
+        CAPTURE(lang);
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        interactive.process(".lang " + lang);
+
+        CHECK(echo(collector, interactive, "x p <http://example.org/c«d»>") == "x p <http://example.org/c\\u00ABd\\u00BB>");
+        const Node node = graph->find_iri("http://example.org/c«d»");
+        CHECK(node != 0);
+        CHECK(graph->iri_of(node) == "http://example.org/c«d»");
+        CHECK(graph->find_iri("http://example.org/cd") == 0);
+
+        // The term as printed names the node once more.
+        CHECK(echo(collector, interactive, "x q <http://example.org/c\\u00ABd\\u00BB>") == "x q <http://example.org/c\\u00ABd\\u00BB>");
+        CHECK(graph->find_iri("http://example.org/c«d»") == node);
+        CHECK(objects_of(*graph, graph->get_node("x", lang), graph->get_node("q", lang)) == objects_of(*graph, graph->get_node("x", lang), graph->get_node("p", lang)));
+
+        // As a subject and as a predicate, it prints the same
+        // way.
+        CHECK(echo(collector, interactive, "<http://example.org/c«d»> <http://example.org/»> y") == "<http://example.org/c\\u00ABd\\u00BB> <http://example.org/\\u00BB> y");
+    }
+}
+
 // The IRI language comes last in the order in which a node's names are
 // shown: a node that also carries a name in a different language is
 // rendered using that name, regardless of the session language, and only a
@@ -416,6 +448,8 @@ TEST_CASE("iri display: each term printed for an IRI node reads back as that nod
         "<https://zelph.org/ns#lt>",
         "< <http://example.org/a> <http://www.w3.org/2000/01/rdf-schema#label> >",
         "< x <http://example.org/a> >",
+        "<http://example.org/c«d»>",
+        "< x <http://example.org/«> >",
         "(<http://example.org/a> <http://example.org/p> <http://www.w3.org/2001/XMLSchema#date>)",
         "((<http://example.org/a> <http://example.org/p> x) <http://example.org/q> < <http://example.org/b> >)",
     };
@@ -904,6 +938,12 @@ TEST_CASE("iri rows: the first IRI of a session imports the module rdf, whicheve
     SUBCASE("zelph/iri-of")
     {
         interactive.process(R"(%(zelph/iri-of (zelph/resolve "x")))");
+    }
+    SUBCASE("zelph/literal")
+    {
+        // A new value node asks the table about the IRI of its datatype,
+        // just as zelph/iri asks about its IRI.
+        interactive.process(R"(%(zelph/literal "v" "http://www.w3.org/2001/XMLSchema#string"))");
     }
     SUBCASE("the guard of the IRI language")
     {
@@ -1897,7 +1937,7 @@ TEST_CASE("iri commands: the help of .name says that the node of an IRI is creat
     interactive.process(".help .name");
     CHECK(any_output_contains(collector, "it creates the node of an IRI as well"));
     CHECK_FALSE(any_output_contains(collector, "unknown here as well"));
-    CHECK(any_output_contains(collector, "a blank node, a statement, a variable and the text of a"));
+    CHECK(any_output_contains(collector, "a blank node, a value node, a statement, a variable and"));
 }
 
 // The help of `.prefix` is where a reader learns what the prefix `zelph:`

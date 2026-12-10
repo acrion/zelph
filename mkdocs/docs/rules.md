@@ -381,12 +381,16 @@ and spacing — or one of
 {"names":{"wikidata":"Q5","en":"human"}}
 {"core":"!"}
 {"blank":"068feb5243a0018d"}
+{"literal":{"lexical":"1952-03-11","datatype":"http://www.w3.org/2001/XMLSchema#date","lang":null}}
 ```
 
 the first naming one node in every language it is known by, the second one
 of zelph's own vocabulary (`!`, `~`, `=>`, …).
 The third is a [blank node](concepts.md#blank-nodes), given by the sixteen
 hexadecimal digits of its identifier, regardless of the names it may carry.
+The fourth is a [value node](rdf-spec/literals.md), the node of an RDF
+literal: the lexical form as it is stored, the full IRI of its datatype, and
+its language tag, which is `null` when the literal lacks one.
 A node printed as an [IRI](concepts.md#iris-and-prefixes), such as
 `<http://example.org/a>` or `rdf:type`, stays in the text: the IRI serves as
 its identifier across every language.
@@ -424,8 +428,8 @@ here for reading):
 
 The field is absent on a contradiction of the data, so counting those means
 counting the records that do **not** have it.
-A statement that a firing leaves unwritten because a blank node would serve
-as its predicate is neither: it constitutes no contradiction, and the file
+A statement that a firing leaves unwritten because a blank node or a value
+node would serve as its predicate is neither: it constitutes no contradiction, and the file
 retains nothing regarding it
 ([Blank Nodes](rdf-spec/blank-nodes.md#a-firing-that-would-make-one-a-predicate)).
 

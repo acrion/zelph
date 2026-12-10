@@ -1,6 +1,6 @@
 # Literals as Value Nodes
 
-An RDF literal becomes a node of a distinct kind: a **value node**. This page specifies what such a node is, what determines when two literals are the same node, where its text is kept, what actions the engine refuses to perform on it, and what aspects of the literal a reader met the graph preserves. Nothing on this page has been implemented yet; a sentence regarding the present engine says "today".
+An RDF literal becomes a node of a distinct kind: a **value node**. This page specifies what such a node is, what determines when two literals are the same node, where its text is kept, what actions the engine refuses to perform on it, and what aspects of the literal a reader met the graph preserves. Of this page, the engine implements the value node itself: its id class, its identity, the interning via the content index, the value store comprising its records, its text arena and its two tables, the refusal to assign a name, to merge, or to occupy a predicate position, the display of a value node, and the functions for Janet, C, and Rust. What remains unimplemented: the dense array for the adjacency of a value node, the value section within a `.bin`, the notation of a literal in a script, the conditions `zelph:lang`, `zelph:datatype`, and `zelph:lexical`, all that a module registers per datatype, labels as names, and the readers. Each of these parts signals its current state in place; a sentence regarding the present engine says "today".
 
 ## What a Value Node Is
 
@@ -10,7 +10,7 @@ A value node stands for a single literal: a lexical form, a datatype, and, for a
 - Its identity is its content. The same datatype, lexical form, and tag always point to the same node within a network, regardless of who creates it: a reader, a script, a rule, or a host program.
 - Its text is stored once and compactly, in a dedicated store: not as a name, and not as a structure of facts.
 
-Today zelph lacks such a node. A value is either a name or a character list, and each carries a defect that the value node removes:
+The engine has this node, and a script creates one via `zelph/literal`, yet no import writes one and a script lacks a notation for one: today, a value brought by an import, or written by a script as a term, is either a name or a character list, and each carries a defect that the value node removes:
 
 - A value stored as a name collides with any other node sharing that spelling. The qualifier layer in the Wikidata import stores values as names within the language `wikidata`, so the string `"Q5"` of a qualifier is the item `Q5`, and a value spelled `nil`, `in`, or `cons` lands on the core node associated with that spelling.
 - A string kept as a character list lacks independent identity. Under `decimal-arithmetic`, the character list of `"123"` is the node of the numeral `&123`, and under `binary-arithmetic`, the character list of `"101"` is `&5`.
@@ -33,16 +33,20 @@ The lexical form is never brought into a canonical form at the time of node crea
 - The numeric id of a literal differs between two networks constructed independently, just as the id of a named node does. Nothing in zelph relies on equal ids across networks: a `.load` replaces the graph, and a program seeking the node of a literal requests it by content.
 - The content index is not saved. It is reconstructed upon loading a network, as the name index is.
 
+The engine performs this interning, and its function that finds or creates a value node can be invoked concurrently from any number of threads, which is what the readers will do. `zelph/literal` and `zelph_literal` create a value node exclusively on the engine’s thread and look one up on every other thread ([Storage](storage.md#programming-interfaces)). What pertains to a file is not yet implemented: a `.bin` stores no value node today, so a load results in a network lacking one, and its counter of sequence numbers resets.
+
 ## The Value Store
 
 The texts live in a **value store** beside the graph:
 
 - One record per value node, stored in a dense array indexed by the node’s sequence number: the position of its text encoded in 48 bits and its length in 32, the index of its datatype and the index of its tag each in 24 bits. A record takes 16 bytes. These widths bound a lexical form to less than 2^32 bytes, the texts of a network to 2^48 bytes, and a network to 2^24 datatypes and an equal number of tags; an import that would surpass any of these limits is refused with a message.
-- A text arena that holds every lexical form exactly once, as bytes with an explicit length. A lexical form may therefore contain any Unicode character, including U+0000, and every layer that hands a lexical form along does so with its length: the `.bin` format, the Janet functions, the C functions with a pointer and a length, the Rust functions with a slice.
+- A text arena that holds the lexical form of each value node exactly once, as bytes with an explicit length: the identical lexical form under two distinct datatypes or under two separate tags lies there twice, once per node. A lexical form may therefore contain any Unicode character, including U+0000, and every layer that hands a lexical form along does so with its length: the `.bin` format, the Janet functions, the C functions with a pointer and a length, the Rust functions with a slice.
 - A table of datatype IRIs and a table of language tags, enabling a record to name its datatype and its tag via a small index. A datatype is identified by the text of its IRI here and in every registration ([Datatypes](#datatypes)).
 - The content index: a set of value-node ids whose hash and equality operations read datatype, tag, and lexical form from the store. It grows without copying its entries and is rebuilt with an exact reserve upon loading a network.
 
 The adjacency of a value node, the facts it participates in, is stored within a second dense array sharing the same index rather than in the node map that holds every other node. Two outcomes arise. A value node costs a fraction of the cost of a named node ([Costs](costs.md)), and literal values never fill the node map, whose bucket array expands by doubling in size in a single step once it is full enough. A node lookup tells the two apart based solely on the id class.
+
+The records, the text arena, the two tables, and the content index are implemented as described, and a literal beyond one of the limits is refused by the function that would create its node. A value node that is removed leaves its record in place as a dead record, and the bytes of its text remain in the arena: both count towards the limits, and a load or `.new`, which replaces the store, releases them. The dense array for adjacency has not yet been implemented: today, the adjacency of a value node resides within the node map, in an entry like that of every other node, meaning a value node is included among the entries of the node map and costs what [Costs](costs.md#value-nodes) measures for it.
 
 The store and the index remain untouched when a graph holds no literal: a session utilizing no RDF feature performs no work for them ([Engine Requirements](engine.md)).
 
@@ -52,14 +56,34 @@ A value node remains as defined in the first section, since the engine refuses a
 
 - **A name.** `.name`, `zelph/name`, and any other naming path refuse attempts to assign a name to a value node, and no label import assigns one to it.
 - **A merge.** A value node is never merged with another node, whether due to a name clash or through any other route.
-- **The predicate position.** A statement with a value node in its predicate role is refused by the parser, by `zelph/fact`, by `zelph_fact` and by every reader. In RDF, a predicate must be an IRI.
+- **The predicate position.** A statement with a value node in its predicate role is refused by the parser, by `zelph/fact`, by `zelph_fact` and by every reader. In RDF, a predicate must be an IRI. When the firing of a rule would write such a statement, because a binding places a value node in the predicate position of a consequence, the firing leaves the statement unwritten, just as it does when a blank node would serve as a predicate ([A Firing That Would Make One a Predicate](blank-nodes.md#a-firing-that-would-make-one-a-predicate)): it is not a contradiction, no trace of the statement stays in the graph, and the run names the pair of the rule and the value node in a `Note:` line at its end, while a quiet run returns the pair under `:unwritten`.
 - **A statement about its text.** `zelph:lang`, `zelph:datatype`, and `zelph:lexical` are conditions that the engine answers from the store ([Querying Terms](querying.md#conditions-the-engine-answers)). When written as a statement or as the consequence of a rule, they are refused, ensuring that no stored fact can contradict the store.
 
 A reader never writes a literal as the subject of a triple, since RDF 1.1 provides no such thing there. zelph itself does so: the statement that links a value node to its expansion has the value node as its subject.
 
+The first three refusals are implemented. A name is refused by the engine’s function responsible for assigning a name to a node, which `.name` invokes when provided with the id of a value node, and by the function used during label import. A merge follows from a shared name between two nodes, hence no path leads to such a merge today: the refusal of the name comes first. The predicate position is refused for a typed statement, for a rule or a query that holds such a statement, and by `zelph/fact`, `zelph_fact`, and `Engine::fact`. What a firing does is also implemented, for the predicate of a consequence, of a statement nested in it, and of a rule it derives. The pairs consisting of a rule and a value node receive their own line, which reads as the line for blank nodes does and stands behind it when a run names pairs of both kinds; under `:unwritten`, the pairs of a rule are ordered by the node’s id, with blank nodes listed before value nodes (a single line, wrapped here for reading):
+
+```
+zelph> %(def v (zelph/literal "v" "http://www.w3.org/2001/XMLSchema#string"))
+<zelph/node "v"^^xsd:string>
+zelph> (X p Y) => (X seen Y) (a Y b)
+zelph> k p ,v
+k p "v"^^xsd:string
+(k seen "v"^^xsd:string) ⇐ (k p "v"^^xsd:string)
+Note: statements whose predicate would be a value node were not written, for 1
+pair of rule and value node: (X p Y) => (X seen Y) (a Y b) with "v"^^xsd:string.
+zelph> m p ,v
+m p "v"^^xsd:string
+(m seen "v"^^xsd:string) ⇐ (m p "v"^^xsd:string)
+```
+
+The fourth refusal arrives together with the conditions and has not been implemented yet.
+
 ## Datatypes
 
-A datatype is a node: the [IRI node](iris.md) corresponding to the IRI of the datatype. It is a standard node, so a statement can make claims about `xsd:date`, and `V zelph:datatype D` binds `D` to that node. The engine creates the node of a datatype alongside the first value node that carries the datatype, not at initialization.
+A datatype is a node: the [IRI node](iris.md) corresponding to the IRI of the datatype. It is a standard node, so a statement can make claims about `xsd:date`, and `V zelph:datatype D` binds `D` to that node. The engine creates no node for the datatype of a value node: a value node keeps the IRI of its datatype as text, and the node of the datatype comes into being just like any other IRI node, when something names it – a statement, a rule, `zelph/iri`, or the condition `zelph:datatype`.
+
+This is implemented, apart from the condition: the creation of a value node does not produce any additional node, and nothing reads the node of a datatype today. A datatype is an IRI that the engine gives a node to, thus the functions creating a value node refuse a datatype exactly when `zelph/iri` refuses its IRI: a text that is not an absolute IRI, and an IRI within the engine’s own namespace `https://zelph.org/ns#` that names nothing of its vocabulary, which is refused everywhere ([The Rows](iris.md#the-rows)). These functions consult the namespace table for the datatype in the same way `zelph/iri` consults it for an IRI, so the first literal in a network imports the module `rdf` exactly as its first IRI does ([What a Network Records](iris.md#what-a-network-records)).
 
 What a session knows beyond that is registered, through the text of the datatype’s IRI: a lexical check, an [expander](expansion.md#expanders) that constructs ordinary graph structure from a value upon request, an order key for SPARQL ([Querying Terms](querying.md#comparing-and-ordering)). A datatype is considered **recognized** once an entry is registered for it. The table lists what the modules of the standard library register; the last column names the page containing the details.
 
@@ -85,6 +109,8 @@ For each row, three rules are in effect:
 - **An unknown datatype is accepted.** Its values are value nodes, written and presented using the full IRI of the datatype.
 - **A literal typed `rdf:langString` lacking a tag is not an RDF 1.1 term.** Every reader and the script notation refuse it as a syntax error.
 
+No registration exists for a datatype at this time, so no lexical form is checked and no value is expanded: every literal is a value node, irrespective of its datatype, which is what the first two rules demand. The third rule is implemented for the functions that create a value node. These functions reject a literal typed `rdf:langString` lacking a tag, and likewise the other literal that is not an RDF 1.1 term, one that carries a tag and a different datatype. They also refuse a tag that does not conform to the form Turtle writes, and a lexical form that is not in UTF-8.
+
 ## Writing, Display, Storage and Interfaces
 
 The remaining pages hold these; in short:
@@ -94,13 +120,15 @@ The remaining pages hold these; in short:
 - **In a `.bin`** the value store is a distinct section, and the header saves the counter of sequence numbers ([Storage](storage.md#the-value-section)).
 - **From Janet, C and Rust** a value node is created or found using `zelph/literal`, `zelph_literal` and `Engine::literal`, and taken apart using `zelph/literal-parts`, `zelph_literal_parts` and `Engine::literal_parts` ([Programming Interfaces](storage.md#programming-interfaces)).
 
+The display and the functions are implemented, so today a value node comes into existence solely through these functions. The notation and the section of a `.bin` are not: no script line reads the printed form yet, and a save refuses a network that holds a value node ([Storage](storage.md#the-value-section)).
+
 ## Labels Are the Exception
 
-One kind of literal does not become a value node by default. A label, a literal that a label predicate such as `rdfs:label` attaches to a resource, becomes a **name** of that resource in the naming language of its tag, just as the JSON import of Wikidata makes names of labels today ([Labels, Names and Languages](names.md)). The node count of an import therefore does not grow with its labels, and scripts that address nodes by their labels continue to function. A rule or a query still reads such a label as a literal: the condition `X rdfs:label L` is answered from the names, and `L` is bound to the value node the label would be ([Querying Terms](querying.md#labels)). A label that cannot become a name stays a value node with a standard statement, just as every description and every alias does.
+This section is not yet implemented. One kind of literal does not become a value node by default. A label, a literal that a label predicate such as `rdfs:label` attaches to a resource, becomes a **name** of that resource in the naming language of its tag, just as the JSON import of Wikidata makes names of labels today ([Labels, Names and Languages](names.md)). The node count of an import therefore does not grow with its labels, and scripts that address nodes by their labels continue to function. A rule or a query still reads such a label as a literal: the condition `X rdfs:label L` is answered from the names, and `L` is bound to the value node the label would be ([Querying Terms](querying.md#labels)). A label that cannot become a name stays a value node with a standard statement, just as every description and every alias does.
 
 ## Clusters
 
-Every node generated during a cluster’s active phase is recorded by the cluster, and discarding it eradicates those nodes alongside every fact that names them. A value node is found through its content, so a node initially created within a scratch cluster may be reused beyond it later. Whether a node that is rediscovered from outside the cluster that originally recorded it leaves that record remains an [open decision](open-decisions.md#clusters-and-nodes-found-by-content); this applies equally to numerals and lists and is advised in that context.
+Every node generated during a cluster’s active phase is recorded by the cluster, and discarding it eradicates those nodes alongside every fact that names them. A value node is found through its content, so a node initially created within a scratch cluster may be reused beyond it later. Whether a node that is rediscovered from outside the cluster that originally recorded it leaves that record remains an [open decision](open-decisions.md#clusters-and-nodes-found-by-content); this applies equally to numerals and lists and is advised in that context. Today, a value node is recorded by the cluster in which it is created, just as every node is, and the drop of that cluster removes it in the same manner as `.cleanup` does ([What the Graph Preserves](#what-the-graph-preserves)): its dead record and its text stay in the store.
 
 ## What the Graph Preserves
 
@@ -117,3 +145,5 @@ For a literal encountered by a reader, the graph retains all information a write
 | A label that became a name | text and tag | which of several label predicates carried it is not kept ([Names](names.md#what-the-graph-preserves)) |
 
 That a value has been read at all is kept by the statements that hold its node. A value node no longer held by any statement is removed by `.cleanup`, just as any other node lacking facts is.
+
+The table concerns the readers, which are not yet implemented. The removal through `.cleanup` is implemented: the node leaves the graph and the content index, while its record stays in the value store as a dead record, and the bytes of its text stay in the arena, until a load or `.new` replaces the store. Its sequence number is not reused, and the same literal, created anew, is a new node bearing its own text.

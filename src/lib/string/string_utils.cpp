@@ -191,6 +191,18 @@ namespace zelph::string
         return out;
     }
 
+    std::size_t closing_quote(const std::string_view text, const std::size_t open) noexcept
+    {
+        for (std::size_t at = open + 1; at < text.size(); ++at)
+        {
+            if (text[at] == '\\')
+                ++at;
+            else if (text[at] == '"')
+                return at;
+        }
+        return std::string_view::npos;
+    }
+
     namespace
     {
         // The spellings associated with registered syntax keywords, see
@@ -400,16 +412,21 @@ namespace zelph::string
             const std::size_t open_pos  = str.find(open, pos);
             const std::size_t quote_pos = str.find('"', pos);
 
-            // A double quote OUTSIDE a marker can only come from
-            // mark_identifier's guillemet branch -- nothing else in a
-            // rendering produces one, and a quote INSIDE a name is reached
-            // through its marker first. Its content is therefore already
-            // finished and is copied through, so that the guillemets in
-            // "«Le Monde»" are read as the name they are and not as a
-            // marker pair that happens to sit there.
+            // A double quote OUTSIDE a marker comes from a name that was
+            // enclosed in quotes during its initial writing --
+            // mark_identifier's guillemet branch -- or signifies the
+            // beginning of the lexical form of a value node, while a quote
+            // INSIDE a name is reached through its marker first. Its
+            // content is therefore already finished and is copied through,
+            // so that the guillemets in "«Le Monde»" are read as the name
+            // they are and not as a marker pair that happens to sit there.
+            // Both kinds escape an internal quote with a backslash, so the
+            // text ends at the first quote that is not escaped: ended at
+            // the first quote of any kind, a literal such as "a\"b"@en left
+            // every name behind it on the line in its marks.
             if (quote_pos != std::string::npos && (open_pos == std::string::npos || quote_pos < open_pos))
             {
-                const std::size_t end = str.find('"', quote_pos + 1);
+                const std::size_t end = closing_quote(str, quote_pos);
                 if (end == std::string::npos)
                 {
                     result.append(str, pos, std::string::npos);

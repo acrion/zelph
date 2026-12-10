@@ -83,6 +83,10 @@ pub enum Kind {
     /// [`blank_at`](Engine::blank_at).
     Blank,
 
+    /// A value node, the node associated with an RDF literal, as provided by
+    /// [`literal`](Engine::literal).
+    Literal,
+
     /// A node whose identifier corresponds to the hash of its parts:
     /// a statement or a set constant.
     Fact,
@@ -108,6 +112,7 @@ impl Kind {
         Some(match value {
             v if v == raw::ZELPH_KIND_NAMED as i32 => Kind::Named,
             v if v == raw::ZELPH_KIND_BLANK as i32 => Kind::Blank,
+            v if v == raw::ZELPH_KIND_LITERAL as i32 => Kind::Literal,
             v if v == raw::ZELPH_KIND_FACT as i32 => Kind::Fact,
             v if v == raw::ZELPH_KIND_VARIABLE as i32 => Kind::Variable,
             v if v == raw::ZELPH_KIND_SET_PATTERN as i32 => Kind::SetPattern,
@@ -116,6 +121,22 @@ impl Kind {
             _ => return None,
         })
     }
+}
+
+/// The literal represented by a value node, as answered by
+/// [`Engine::literal_parts`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LiteralParts {
+    /// The lexical form, exactly as the node was created with it. It may hold
+    /// any character, including U+0000.
+    pub lexical: String,
+
+    /// The IRI associated with the datatype.
+    pub datatype: String,
+
+    /// The lowercase language tag, which only a language-tagged string
+    /// possesses.
+    pub lang: Option<String>,
 }
 
 type OutputCallback = Box<dyn FnMut(Channel, &str, bool)>;
@@ -296,6 +317,98 @@ impl Engine {
         let iri = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
         unsafe { zelph_sys::zelph_string_free(text) };
         Ok(Some(iri))
+    }
+
+    /// The value node of an RDF literal, created when the graph does not yet
+    /// hold it: the node of a lexical form, a datatype, and, for a
+    /// language-tagged string, a tag.
+    ///
+    /// The same three always give the same node within a network. The lexical
+    /// form is compared byte for byte and never brought into a canonical form,
+    /// so `"01"` and `"1"` of the same datatype represent two distinct nodes;
+    /// it is passed as the slice it is and may hold any character, including
+    /// U+0000. `datatype` is the absolute IRI of the datatype without angle
+    /// brackets, such as `http://www.w3.org/2001/XMLSchema#date`, and a plain
+    /// string has `http://www.w3.org/2001/XMLSchema#string`. `lang` is given
+    /// exactly for the datatype
+    /// `http://www.w3.org/1999/02/22-rdf-syntax-ns#langString` and is kept in
+    /// lowercase.
+    ///
+    /// No node is created for the datatype: its node is the node associated
+    /// with its IRI, which [`iri`](Engine::iri) or a statement brings. The
+    /// namespace table is consulted regarding the datatype in the same way
+    /// that `iri` asks it about an IRI, so whatever `iri` says about the
+    /// module `rdf` and the standard library holds true here as well. A
+    /// datatype that is not an absolute IRI or one to whose IRI `iri` would
+    /// give no node (an IRI under `https://zelph.org/ns#` that names nothing
+    /// of the engine's vocabulary), a tag that is malformed, a tag given with
+    /// a datatype other than
+    /// `http://www.w3.org/1999/02/22-rdf-syntax-ns#langString`, and that
+    /// datatype lacking a tag are all refused via [`ErrorKind::Runtime`]. An
+    /// empty tag counts as no tag. A value node carries no name, and
+    /// [`fact`](Engine::fact) refuses it as a predicate.
+    pub fn literal(&self, lexical: &str, datatype: &str, lang: Option<&str>) -> Result<Node> {
+        let datatype = cstring(datatype)?;
+        let lang = lang.map(cstring).transpose()?;
+        let mut node: zelph_sys::zelph_node = 0;
+
+        check(unsafe {
+            zelph_sys::zelph_literal(
+                self.raw,
+                lexical.as_ptr().cast::<c_char>(),
+                lexical.len(),
+                datatype.as_ptr(),
+                lang.as_ref().map_or(ptr::null(), |l| l.as_ptr()),
+                &mut node,
+            )
+        })?;
+
+        Ok(Node(node))
+    }
+
+    /// The literal represented by a value node, or `None` for a node that is
+    /// not a value node: what [`literal`](Engine::literal) was given, with the
+    /// tag in lowercase. `literal` gives the node once more for it.
+    pub fn literal_parts(&self, node: Node) -> Result<Option<LiteralParts>> {
+        let mut lexical: *mut c_char = ptr::null_mut();
+        let mut length: usize = 0;
+        let mut datatype: *mut c_char = ptr::null_mut();
+        let mut lang: *mut c_char = ptr::null_mut();
+
+        check(unsafe {
+            zelph_sys::zelph_literal_parts(
+                self.raw,
+                node.0,
+                &mut lexical,
+                &mut length,
+                &mut datatype,
+                &mut lang,
+            )
+        })?;
+
+        if lexical.is_null() {
+            return Ok(None);
+        }
+
+        // The lexical form is read along with its length: a zero byte inside
+        // it counts as one of its characters.
+        let parts = unsafe {
+            LiteralParts {
+                lexical: String::from_utf8_lossy(std::slice::from_raw_parts(
+                    lexical.cast::<u8>(),
+                    length,
+                ))
+                .into_owned(),
+                datatype: CStr::from_ptr(datatype).to_string_lossy().into_owned(),
+                lang: (!lang.is_null()).then(|| CStr::from_ptr(lang).to_string_lossy().into_owned()),
+            }
+        };
+        unsafe {
+            zelph_sys::zelph_string_free(lexical);
+            zelph_sys::zelph_string_free(datatype);
+            zelph_sys::zelph_string_free(lang);
+        }
+        Ok(Some(parts))
     }
 
     /// The kind of node that `node` is. The answer is read from the id
@@ -567,7 +680,10 @@ impl Engine {
 
     /// Save the graph, as the `.save` command does. The path must end in
     /// `.bin`. A `=>` fact written by [`fact`](Engine::fact) undergoes
-    /// verification first, as before a run (see there).
+    /// verification first, as before a run (see there). A network that holds a
+    /// value node ([`literal`](Engine::literal)) is refused via
+    /// [`ErrorKind::Runtime`], and nothing is written: a file does not yet
+    /// store the texts of value nodes.
     ///
     /// What a compiled net has learnt lives in the net until
     /// [`Net::write_back`] puts it into the graph, so a save without that

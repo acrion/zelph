@@ -47,11 +47,17 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
  *     components, so it yields the same number across every engine when
  *     based on identical nodes, and the number assigned to a blank node is
  *     derived from a hash of its document and either its label or its
- *     ordinal. 0 is not a node.
+ *     ordinal. A value node, the node representing a literal, takes the next
+ *     number from a counter unique to it, so just like a named node it might
+ *     receive a different number in an engine that builds the same graph
+ *     independently, and a program requests it by its content
+ *     (zelph_literal). 0 is not a node.
  *   - Strings are UTF-8. Strings passed IN are borrowed for the duration of
  *     the call. Strings handed OUT are owned by the caller and released with
  *     zelph_string_free(); the sole exception is zelph_last_error(), which
- *     borrows out of thread-local storage.
+ *     borrows out of thread-local storage. A string ends at its first zero
+ *     byte, except for the lexical form of a literal, which is passed in
+ *     both directions with its length and may hold one.
  *   - Arrays handed OUT are written into a caller-supplied buffer. The
  *     accompanying count is in/out: on entry the buffer's capacity in
  *     elements, on return the number of elements the call produced. When the
@@ -77,9 +83,11 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
  * "zelph_resolve: '<name>' has no node, and creating one is main thread
  * only". Reading the graph
  * (zelph_fact_parts, zelph_list_elements, zelph_name, zelph_iri_of,
- * zelph_sources, zelph_targets, zelph_exists, zelph_node_kind) is permitted.
+ * zelph_literal_parts, zelph_sources, zelph_targets, zelph_exists,
+ * zelph_node_kind) is permitted.
  * On a different thread, zelph_blank and zelph_blank_at perform only a lookup
- * of a blank node, and zelph_iri only a lookup of the node of an IRI, just as
+ * of a blank node, zelph_iri only a lookup of the node of an IRI, and
+ * zelph_literal only a lookup of the node of a literal, just as
  * zelph_resolve does for a name. A compiled net can be evaluated
  * concurrently from any number of threads, even while another thread trains
  * the same net -- this assurance is provided by NeuralNet itself -- and
@@ -190,8 +198,8 @@ extern "C"
        thread. */
     ZELPH_EXPORT const char* zelph_last_error(void);
 
-    /* Release a string handed out by this API (zelph_name, zelph_iri_of). Passing null is
-       allowed and does nothing. */
+    /* Release a string handed out by this API (zelph_name, zelph_iri_of,
+       zelph_literal_parts). Passing null is allowed and does nothing. */
     ZELPH_EXPORT void zelph_string_free(char* text);
 
     /* Create the engine. `output` may be null, in which case output goes to
@@ -216,7 +224,8 @@ extern "C"
        solely from the id: NAMED refers to a node that takes its id from the
        node counter (a named node, a core node, and every other such node),
        FACT denotes a node whose id is the hash of its parts (a statement, a
-       set constant), and the final three are the kinds of rule text. */
+       set constant), SET_PATTERN, RECIPE and TEMPLATE are the kinds of rule
+       text, and LITERAL is a value node, the node of an RDF literal. */
     enum zelph_kind
     {
         ZELPH_KIND_NAMED       = 0,
@@ -225,7 +234,8 @@ extern "C"
         ZELPH_KIND_VARIABLE    = 3,
         ZELPH_KIND_SET_PATTERN = 4,
         ZELPH_KIND_RECIPE      = 5,
-        ZELPH_KIND_TEMPLATE    = 6
+        ZELPH_KIND_TEMPLATE    = 6,
+        ZELPH_KIND_LITERAL     = 7
     };
 
     /* The blank node that the document of this identity names by `label`,
@@ -283,6 +293,55 @@ extern "C"
        and nothing from the graph, so it is permitted on every thread, and the
        node need not exist. */
     ZELPH_EXPORT int32_t zelph_node_kind(zelph_engine* engine, zelph_node node, int32_t* out_kind);
+
+    /* The value node of an RDF literal, created if the graph does not already
+       hold it: the node defined by a lexical form, a datatype, and, for a
+       language-tagged string, a tag. The same three always give the same node
+       within a network. The lexical form consists of `lexical_length` bytes of
+       UTF-8 at `lexical`, compared byte for byte and never converted to a
+       canonical form: it does not end at a zero byte, and `lexical` may be
+       null when the length is 0. `datatype` is the absolute IRI of the
+       datatype, without angle brackets, such as
+       `http://www.w3.org/2001/XMLSchema#date`; a plain string uses
+       `http://www.w3.org/2001/XMLSchema#string`. `lang` is the language tag
+       and is given exactly for the datatype
+       `http://www.w3.org/1999/02/22-rdf-syntax-ns#langString`, and is null or
+       empty for all others; it is kept in lowercase. No node is created for
+       the datatype: its node is the node associated with its IRI, which
+       zelph_iri or a statement brings. The namespace table is consulted for
+       the datatype exactly as zelph_iri consults it for an IRI, so the
+       behaviour of zelph_iri regarding the module `rdf` and the standard
+       library holds here as well. Rejected are a lexical form that is not
+       valid UTF-8, a datatype that is not an absolute IRI or to whose IRI
+       zelph_iri would give no node (an IRI under `https://zelph.org/ns#` that
+       names nothing of the engine's vocabulary), a tag that is malformed, a
+       tag given with a different datatype than the one specified above, and
+       that datatype lacking a tag. A value node carries no name and is refused
+       as the predicate of a statement. On a thread distinct from the engine's,
+       the node is only looked up, and a literal lacking a node is rejected
+       there, just as zelph_resolve refuses a name. */
+    ZELPH_EXPORT int32_t zelph_literal(zelph_engine* engine,
+                                       const char*   lexical,
+                                       size_t        lexical_length,
+                                       const char*   datatype,
+                                       const char*   lang,
+                                       zelph_node*   out_node);
+
+    /* The literal a value node represents: its lexical form along with its
+       length in bytes, the IRI of its datatype, and its language tag, which is
+       null in *out_lang for a literal lacking one. The lexical form may hold
+       zero bytes, hence its length determines where it ends; a single
+       additional zero byte comes after it, so a form that holds none is a C
+       string as well. For a node that is not a value node, all three results
+       are null and the length is 0, which constitutes a valid answer and not
+       an error. It reads the graph, thus it is permitted on every thread. Free
+       each of the three results using zelph_string_free. */
+    ZELPH_EXPORT int32_t zelph_literal_parts(zelph_engine* engine,
+                                             zelph_node    node,
+                                             char**        out_lexical,
+                                             size_t*       out_lexical_length,
+                                             char**        out_datatype,
+                                             char**        out_lang);
 
     /* Create the fact (subject predicate object...) and return its node. At
        least one object is required. The call functions as an assertion, as
@@ -406,7 +465,9 @@ extern "C"
 
     /* Save the graph, exactly as the .save command does. The path must end
        in .bin. A => fact written by zelph_fact undergoes verification first,
-       as before a run (see zelph_fact). */
+       as before a run (see zelph_fact). A network that holds a value node
+       (zelph_literal) is refused with ZELPH_RUNTIME_ERROR, and nothing is
+       written: a file does not yet store the texts of value nodes. */
     ZELPH_EXPORT int32_t zelph_save(zelph_engine* engine, const char* path);
 
     /* ------------------------------------------------------------ reasoning */
