@@ -82,7 +82,7 @@ namespace zelph::console
             "Exploring the Network",
             "  .stat                                     – Show network statistics (nodes, RAM usage, name entries, languages, rules, facts with multiple objects)",
             "  .explain [<fact>] [depth]                 – Reconstruct why a fact holds (proof tree; no arg: last output, 0 = unlimited depth); alias: .why",
-            "  .list <count>                             – List first N existing nodes (internal map order, with details)",
+            "  .list <count>                             – List first N existing nodes (internal order, value nodes last, with details)",
             "  .clist <count>                            – List first N nodes named in current language (sorted by ID if feasible)",
             "  .node [<name|id|fact>]                    – Show detailed node information; defaults to last output node",
             "  .out <name|id|fact> [count]               – List details of outgoing connected nodes (default 20)",
@@ -341,7 +341,9 @@ namespace zelph::console
                          "share -- then resolves to the one of them that ranks first (see .help .load)."},
 
             {".list", ".list <count>\n"
-                      "Lists the first N existing nodes in the network (in internal map iteration order).\n"
+                      "Lists the first N existing nodes in the network, in the engine's internal\n"
+                      "order. The value nodes, the nodes of literals, come last, in the order in\n"
+                      "which they were created.\n"
                       "For each node: ID, non-empty names in all languages, connection counts, representation, and Wikidata URL if available."},
 
             {".clist", ".clist <count>\n"
@@ -1532,12 +1534,13 @@ namespace zelph::console
                                 "Janet, which ends its answer with :truncated where the budget ran out."},
             {".node-map-load-factor", ".node-map-load-factor [<factor>|default]\n"
                                       "Shows or sets the load factor the node map may reach once its bucket\n"
-                                      "array has 2^31 buckets. The node map holds one entry per node, and its\n"
-                                      "bucket array doubles when the entries exceed the load factor times the\n"
-                                      "number of buckets; below 2^31 buckets the factor is always 0.8. The\n"
-                                      "array has 2^31 buckets beyond 858,993,472 nodes and takes 16 GiB then,\n"
-                                      "and its one remaining doubling adds another 16 GiB at once: at node\n"
-                                      "1,717,986,945 at 0.8, at node 1,932,735,233 at 0.9, at node\n"
+                                      "array has 2^31 buckets. The node map holds one entry per node, except\n"
+                                      "for a value node, the node of a literal, which has none. Its bucket\n"
+                                      "array doubles when the entries exceed the load factor times the number\n"
+                                      "of buckets; below 2^31 buckets the factor is always 0.8. The array has\n"
+                                      "2^31 buckets beyond 858,993,472 entries and takes 16 GiB then, and its\n"
+                                      "one remaining doubling adds another 16 GiB at once: at entry\n"
+                                      "1,717,986,945 at 0.8, at entry 1,932,735,233 at 0.9, at entry\n"
                                       "2,040,109,441 at 0.95. A higher factor defers that step, and a lookup\n"
                                       "in so full a map takes longer (memory vs. speed).\n"
                                       "  (no argument) – show the current factor\n"

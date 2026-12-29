@@ -47,6 +47,33 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <utility>
 #include <vector>
 
+// Keeps a function out of line: the half of a reader that the hot path invokes
+// solely in the rare state, and which would otherwise grow the reader that
+// every call pays for. Written per compiler, as MSVC is unaware of the GNU
+// attribute.
+#if defined(_MSC_VER) && !defined(__clang__)
+    #define ZELPH_NOINLINE __declspec(noinline)
+#else
+    #define ZELPH_NOINLINE [[gnu::noinline]]
+#endif
+
+// Keeps a reader of the graph inline wherever it is called. Once the node map
+// has missed, a lookup (Network::entry_of) tests whether the node is a value
+// node and calls into the array of value nodes, and that call weighs enough
+// in a compiler's estimate of a reader's size to keep the reader out of line:
+// left to itself, Clang does so with seven of them, which costs a session
+// without value nodes about 1 % of its instructions, and a GCC build needs
+// 0.6 % more. The macro marks the lookup and the functions that take one side
+// from it, these seven readers, and the five functions of Zelph that hand one
+// of them on (zelph.cpp). The five are not declared inline, and GCC warns
+// about the attribute on each (-Wattributes); the warnings are accepted,
+// since the attribute takes effect all the same.
+#if defined(_MSC_VER) && !defined(__clang__)
+    #define ZELPH_FORCE_INLINE __forceinline
+#else
+    #define ZELPH_FORCE_INLINE [[gnu::always_inline]]
+#endif
+
 namespace zelph::network
 {
     // The two sides of a node's adjacency, captured in a single entry within
@@ -66,12 +93,26 @@ namespace zelph::network
     // to that side would find no entry; exists(), count(), and traversal
     // across all nodes proceed according to the left side, and a save writes
     // each side of the entries that hold it.
+    //
+    // A value node (Network::is_literal) has no entry in the map: its two
+    // sides stand in a value_node_array, at its sequence number.
     struct node_entry
     {
         adjacency_set left;
         adjacency_set right;
     };
     using node_map = ankerl::unordered_dense::segmented_map<Node, node_entry>;
+
+    // The adjacency of the value nodes, kept apart from the node map: one
+    // entry for each sequence number the value store has given out, at that
+    // number, so the entry carries no key and costs no bucket (32 bytes,
+    // where a node map entry takes 40 and a share of the bucket array). The
+    // array grows by segments of a fixed size and never moves an entry. The
+    // entry of a value node that is gone, or of a sequence number that no
+    // node took, holds two absent sides (adjacency_set::absent()) and stays
+    // in place until the store is emptied, as its record does
+    // (ValueStore::erase).
+    using value_node_array = ankerl::unordered_dense::segmented_vector<node_entry>;
 
     class Network
     {
@@ -224,16 +265,14 @@ namespace zelph::network
                 note_removal(b);
             }
 
-            auto leftIt = _nodes.find(a);
-            if (leftIt != _nodes.end())
+            if (node_entry* const from = entry_of(a))
             {
-                leftIt->second.left.erase(b);
+                from->left.erase(b);
             }
 
-            auto rightIt = _nodes.find(b);
-            if (rightIt != _nodes.end())
+            if (node_entry* const to = entry_of(b))
             {
-                rightIt->second.right.erase(a);
+                to->right.erase(a);
             }
 
             // Remove probability if exists
@@ -282,30 +321,47 @@ namespace zelph::network
                 if (it != _weights.end()) _weights.erase(it);
             };
 
-            const auto entry = _nodes.find(node);
-            if (entry != _nodes.end())
+            // The edges of `node` taken from its neighbours. A neighbour may
+            // be a value node, whose sides stand in the array.
+            const auto detach = [&](const node_entry& sides)
             {
                 // Incoming: every `from` that has `node` among its outgoing edges.
-                for (const Node from : entry->second.right)
+                for (const Node from : sides.right)
                 {
-                    const auto it = _nodes.find(from);
-                    if (it != _nodes.end()) it->second.left.erase(node);
+                    if (node_entry* const it = entry_of(from)) it->left.erase(node);
                     drop_weight(from, node);
                     if (watching) note_removal(from);
                 }
 
                 // Outgoing: every `to` that has `node` among its incoming edges.
-                for (const Node to : entry->second.left)
+                for (const Node to : sides.left)
                 {
-                    const auto it = _nodes.find(to);
-                    if (it != _nodes.end()) it->second.right.erase(node);
+                    if (node_entry* const it = entry_of(to)) it->right.erase(node);
                     drop_weight(node, to);
                     if (watching) note_removal(to);
                 }
+            };
 
+            const auto entry = _nodes.find(node);
+            if (entry != _nodes.end())
+            {
+                detach(entry->second);
                 if (entry->second.left.is_absent()) --_absent_left;
                 if (entry->second.right.is_absent()) --_absent_right;
                 _nodes.erase(entry);
+            }
+            else if (is_literal(node))
+            {
+                // The entry of a value node stays in the array, with both
+                // sides absent: the sequence number is not given out again
+                // (value_node_array).
+                if (node_entry* const value = value_entry(node))
+                {
+                    detach(*value);
+                    value->left  = adjacency_set::absent();
+                    value->right = adjacency_set::absent();
+                    --_value_nodes_live;
+                }
             }
 
             // Each deletion of a node goes through this point, making it
@@ -425,11 +481,13 @@ namespace zelph::network
             std::vector<Node> all_nodes;
             {
                 std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
-                all_nodes.reserve(_nodes.size() - _absent_left);
+                all_nodes.reserve(_nodes.size() - _absent_left + _value_nodes_live);
                 for (const auto& p : _nodes)
                 {
                     if (!p.second.left.is_absent()) all_nodes.push_back(p.first);
                 }
+                for_each_value_node([&all_nodes](const Node n)
+                                    { all_nodes.push_back(n); });
             }
 
             std::vector<Node> isolated;
@@ -491,7 +549,7 @@ namespace zelph::network
         }
         std::uint64_t graph_epoch() const { return _graph_epoch.load(std::memory_order_acquire); }
 
-        bool exists(Node a) const
+        ZELPH_FORCE_INLINE bool exists(Node a) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_left);
             return find_left(a) != nullptr;
@@ -505,8 +563,8 @@ namespace zelph::network
             }
 
             std::shared_lock<std::shared_mutex> lock(_smtx_left);
-            auto                                itLeft = _nodes.find(a);
-            if (itLeft != _nodes.end() && itLeft->second.left.count(b) == 1)
+            const adjacency_set* const          outgoing = left_of(a);
+            if (outgoing != nullptr && outgoing->count(b) == 1)
             {
                 Node             hash;
                 std::shared_lock lock3(_mtx_weights);
@@ -628,10 +686,11 @@ namespace zelph::network
             return id;
         }
 
+        // The nodes of the node map and the value nodes.
         Node count() const
         {
             std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
-            return _nodes.size() - _absent_left;
+            return _nodes.size() - _absent_left + _value_nodes_live;
         }
 
         // The load factor the node map uses once its bucket array reaches
@@ -884,13 +943,14 @@ namespace zelph::network
         // node present in the graph. An entry of which a partial load read
         // one side remains unchanged, and a write requiring the other side
         // is rejected, just as it is for every node within such a view (see
-        // connect).
+        // connect). A value node is found and never created here
+        // (create_entry).
         Node find_or_create(const Node a)
         {
             std::unique_lock<std::shared_mutex> lock_left(_smtx_left);
             std::unique_lock<std::shared_mutex> lock_right(_smtx_right);
 
-            if (_nodes.find(a) == _nodes.end())
+            if (entry_of(a) == nullptr)
             {
                 create_entry(a);
                 note_created(a);
@@ -919,6 +979,16 @@ namespace zelph::network
         // The order of lock acquisition follows that of a removal, which
         // holds the adjacency locks when it reaches the store.
         //
+        // The adjacency of a value node lies in the array at its sequence
+        // number (value_node_array) and never in the node map: literal()
+        // is the only function that gives a value node its entry, and
+        // none of the four that add an entry to the map adds one for it.
+        // create_entry, load_left, and load_right take the id they are
+        // given and refuse the class; insert_fact_single_object_trusted
+        // adds the node of the statement alone, whose id is a hash. A
+        // lookup of a node probes the map first and tests the id class
+        // only when the map holds no entry (entry_of).
+        //
         // A network that has created no value node leaves the store
         // untouched (_values_awake): a lookup, the count, and the clearing
         // before a load answer without the lock.
@@ -933,9 +1003,10 @@ namespace zelph::network
 
         // The node corresponding to a literal, created when the graph
         // holds none; `created` says which. A new node gets an empty entry
-        // in the node map and is recorded by the active cluster, as every
-        // created node is. Throws std::length_error for a literal the
-        // value store cannot accommodate (ValueStore::Limits).
+        // in the array of value nodes and is recorded by the active
+        // cluster, as every created node is. Throws std::length_error for
+        // a literal the value store cannot accommodate
+        // (ValueStore::Limits).
         Node literal(const std::string_view lexical, const std::string_view datatype, const std::string_view tag, bool* const created = nullptr)
         {
             if (created != nullptr) *created = false;
@@ -947,24 +1018,16 @@ namespace zelph::network
 
             if (const Node existing = _values.find(lexical, datatype, tag)) return existing;
 
-            // A value node is introduced into the node map here and in no
-            // other location, so an entry under the id the store will
-            // assign next represents no value of this store: it came from a
-            // file that this engine did not write. The two are not merged
-            // into a single node.
-            const Node id = _values.next_id();
-            if (_nodes.find(id) != _nodes.end())
-                throw std::logic_error("Network::literal: the graph holds node " + std::to_string(id) + ", the id of the next value node, without a value");
-
             // From this point onward, the store is no longer the one
             // that a network devoid of a value node leaves untouched,
             // even when the creation fails after the store has taken a
             // part of the literal.
+            const Node id = _values.next_id();
             _values_awake.store(true, std::memory_order_release);
             _values.add(lexical, datatype, tag);
             try
             {
-                create_entry(id);
+                create_value_entry(id);
             }
             catch (...)
             {
@@ -1095,7 +1158,8 @@ namespace zelph::network
             std::shared_lock<std::shared_mutex> lock_right(_smtx_right);
 
             // A side that a partial load did not read is empty, and the
-            // subject test below fails on it.
+            // subject test below fails on it. The node of a fact is a hash,
+            // never a value node, so the map alone holds it.
             const auto rel = _nodes.find(relation);
             if (rel == _nodes.end()) return false; // relation node does not exist
 
@@ -1114,18 +1178,18 @@ namespace zelph::network
             return true;
         }
 
-        bool has_left_edge(Node b, Node a) const
+        ZELPH_FORCE_INLINE bool has_left_edge(Node b, Node a) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_right);
-            auto                                it = _nodes.find(b);
-            return it != _nodes.end() && it->second.right.count(a) == 1;
+            const adjacency_set* const          incoming = right_of(b);
+            return incoming != nullptr && incoming->count(a) == 1;
         }
 
-        bool has_right_edge(Node a, Node b) const
+        ZELPH_FORCE_INLINE bool has_right_edge(Node a, Node b) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_left);
-            auto                                it = _nodes.find(a);
-            return it != _nodes.end() && it->second.left.count(b) == 1;
+            const adjacency_set* const          outgoing = left_of(a);
+            return outgoing != nullptr && outgoing->count(b) == 1;
         }
 
         bool snapshot_left_of(Node b, adjacency_set& out) const
@@ -1147,61 +1211,62 @@ namespace zelph::network
         {
             out.clear();
             std::shared_lock<std::shared_mutex> lock(_smtx_right);
-            auto                                it = _nodes.find(b);
-            if (it == _nodes.end()) return 0;
-            for (const Node n : it->second.right)
+            const adjacency_set* const          incoming = right_of(b);
+            if (incoming == nullptr) return 0;
+            for (const Node n : *incoming)
                 if (n > after) out.push_back(n);
-            return it->second.right.size();
+            return incoming->size();
         }
 
         // Size-only counterpart of snapshot_left_of: the number of incoming
         // edges of b (for a predicate node: the number of facts using it as
         // relation type) WITHOUT copying the adjacency set. Used for
         // cardinality heuristics such as condition ordering.
-        size_t left_count_of(Node b) const
+        ZELPH_FORCE_INLINE size_t left_count_of(Node b) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_right);
-            auto                                it = _nodes.find(b);
-            return it == _nodes.end() ? 0 : it->second.right.size();
+            const adjacency_set* const          incoming = right_of(b);
+            return incoming == nullptr ? 0 : incoming->size();
         }
 
-        size_t right_count_of(Node b) const
+        ZELPH_FORCE_INLINE size_t right_count_of(Node b) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_left);
-            auto                                it = _nodes.find(b);
-            return it == _nodes.end() ? 0 : it->second.left.size();
+            const adjacency_set* const          outgoing = left_of(b);
+            return outgoing == nullptr ? 0 : outgoing->size();
         }
 
         // get predecessors / incoming edges
         adjacency_set get_left(const Node b) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_right);
-            auto                                it = _nodes.find(b);
-            if (it == _nodes.end())
+            const adjacency_set* const          incoming = right_of(b);
+            if (incoming == nullptr)
             {
                 return {};
             }
-            return it->second.right;
+            return *incoming;
         }
 
         // get successors / outgoing edges
         adjacency_set get_right(const Node b) const
         {
             std::shared_lock<std::shared_mutex> lock(_smtx_left);
-            auto                                it = _nodes.find(b);
-            if (it == _nodes.end())
+            const adjacency_set* const          outgoing = left_of(b);
+            if (outgoing == nullptr)
             {
                 return {};
             }
-            return it->second.left;
+            return *outgoing;
         }
 
         // --- ReadScope: one shared lock pair for a whole read-only region ---
         //
         // Acquires BOTH adjacency locks in shared mode (left before right --
         // the writer order of connect()) and hands out REFERENCES into the
-        // node map for its lifetime. Replaces sequences of get_right/get_left
-        // calls that each paid a rwlock pair plus a full adjacency_set copy.
+        // node map and the array of value nodes for its lifetime. Replaces
+        // sequences of get_right/get_left calls that each paid a rwlock pair
+        // plus a full adjacency_set copy.
         //
         // HARD RULES for code running under a live scope:
         //  - never write to the network,
@@ -1230,10 +1295,10 @@ namespace zelph::network
 
             // Successors / outgoing edges of b -- the reference counterpart
             // of Network::get_right (which reads the left side; see there).
-            const adjacency_set& right(const Node b) const
+            ZELPH_FORCE_INLINE const adjacency_set& right(const Node b) const
             {
-                const auto it = _n->_nodes.find(b);
-                return it == _n->_nodes.end() ? empty_set() : it->second.left;
+                const adjacency_set* const outgoing = _n->left_of(b);
+                return outgoing == nullptr ? empty_set() : *outgoing;
             }
 
             // right() and exists() in ONE probe, for callers that ask both of
@@ -1248,10 +1313,10 @@ namespace zelph::network
             }
 
             // Predecessors / incoming edges of b (counterpart of get_left).
-            const adjacency_set& left(const Node b) const
+            ZELPH_FORCE_INLINE const adjacency_set& left(const Node b) const
             {
-                const auto it = _n->_nodes.find(b);
-                return it == _n->_nodes.end() ? empty_set() : it->second.right;
+                const adjacency_set* const incoming = _n->right_of(b);
+                return incoming == nullptr ? empty_set() : *incoming;
             }
 
             bool exists(const Node a) const
@@ -1358,8 +1423,8 @@ namespace zelph::network
 
             {
                 std::shared_lock<std::shared_mutex> lock(_smtx_left);
-                auto                                it = _nodes.find(a);
-                if (it == _nodes.end() || it->second.left.count(b) == 0)
+                const adjacency_set* const          outgoing = left_of(a);
+                if (outgoing == nullptr || outgoing->count(b) == 0)
                 {
                     throw std::runtime_error("Network::set_edge_weight: no synapse and no edge " + std::to_string(a) + " -> " + std::to_string(b));
                 }
@@ -2152,6 +2217,55 @@ namespace zelph::network
         std::size_t _load_reserved{0};
         std::size_t _load_growths{0};
 
+        // See value_node_array. The array's size and the entries it marks
+        // as gone change solely when both adjacency locks are held
+        // exclusively, and a side's sets are updated under that side's
+        // lock, as for the node map. `_value_nodes_live` counts the entries
+        // that are not gone.
+        value_node_array _value_nodes;
+        std::size_t      _value_nodes_live{0};
+
+        // The entry of `n`: the node map's, or, for a value node, the one in
+        // the array at its sequence number, or null if neither holds it,
+        // which is the case for a value node that is gone. Under the lock of
+        // one side at least: every writer of the array holds both locks.
+        //
+        // The map is probed first, and the id class is tested only once it
+        // has missed. No value node stands in the map, so a lookup of one
+        // costs a probe that misses, and a lookup of any other node costs
+        // the probe alone, with the test added only where the id is no
+        // node. What follows the test stays out of line (value_entry). The
+        // lookup is inline in every reader that makes it
+        // (ZELPH_FORCE_INLINE). A reader marked the same way is itself
+        // inline wherever it is called; any other, get_left, get_right,
+        // and probability among them, is inline where the compiler
+        // decides so.
+        ZELPH_FORCE_INLINE const node_entry* entry_of(const Node n) const
+        {
+            const auto it = _nodes.find(n);
+            if (it != _nodes.end()) return &it->second;
+            return is_literal(n) ? value_entry(n) : nullptr;
+        }
+        ZELPH_FORCE_INLINE node_entry* entry_of(const Node n)
+        {
+            return const_cast<node_entry*>(std::as_const(*this).entry_of(n));
+        }
+
+        // The entry of the value node `n` in the array, or null if the
+        // array holds none at its sequence number or holds that of a node
+        // that is gone.
+        ZELPH_NOINLINE const node_entry* value_entry(const Node n) const
+        {
+            const std::uint64_t sequence = n & ValueStore::id_payload;
+            if (sequence >= _value_nodes.size()) return nullptr;
+            const node_entry& entry = _value_nodes[static_cast<std::size_t>(sequence)];
+            return entry.left.is_absent() ? nullptr : &entry;
+        }
+        node_entry* value_entry(const Node n)
+        {
+            return const_cast<node_entry*>(std::as_const(*this).value_entry(n));
+        }
+
         // The left or the right side of `n`, or null if it lacks that side:
         // `n` does not exist, or a partial load did not read that side. Under
         // the lock of that side.
@@ -2159,33 +2273,76 @@ namespace zelph::network
         // The side itself is tested only while at least one entry lacks a
         // side, ensuring that exists() reads no more than the key in each
         // session that does not have a one-sided partial load.
-        adjacency_set* find_left(const Node n)
+        ZELPH_FORCE_INLINE adjacency_set* find_left(const Node n)
         {
-            const auto it = _nodes.find(n);
-            return it == _nodes.end() || (_absent_left != 0 && it->second.left.is_absent()) ? nullptr : &it->second.left;
+            node_entry* const entry = entry_of(n);
+            return entry == nullptr || (_absent_left != 0 && entry->left.is_absent()) ? nullptr : &entry->left;
         }
-        const adjacency_set* find_left(const Node n) const
+        ZELPH_FORCE_INLINE const adjacency_set* find_left(const Node n) const
         {
-            const auto it = _nodes.find(n);
-            return it == _nodes.end() || (_absent_left != 0 && it->second.left.is_absent()) ? nullptr : &it->second.left;
+            const node_entry* const entry = entry_of(n);
+            return entry == nullptr || (_absent_left != 0 && entry->left.is_absent()) ? nullptr : &entry->left;
         }
-        adjacency_set* find_right(const Node n)
+        ZELPH_FORCE_INLINE adjacency_set* find_right(const Node n)
         {
-            const auto it = _nodes.find(n);
-            return it == _nodes.end() || (_absent_right != 0 && it->second.right.is_absent()) ? nullptr : &it->second.right;
+            node_entry* const entry = entry_of(n);
+            return entry == nullptr || (_absent_right != 0 && entry->right.is_absent()) ? nullptr : &entry->right;
         }
-        const adjacency_set* find_right(const Node n) const
+        ZELPH_FORCE_INLINE const adjacency_set* find_right(const Node n) const
         {
-            const auto it = _nodes.find(n);
-            return it == _nodes.end() || (_absent_right != 0 && it->second.right.is_absent()) ? nullptr : &it->second.right;
+            const node_entry* const entry = entry_of(n);
+            return entry == nullptr || (_absent_right != 0 && entry->right.is_absent()) ? nullptr : &entry->right;
+        }
+
+        // The left or the right side of `n` as its entry holds it, also
+        // where a partial load did not read it, or null if no entry holds
+        // `n`: for a reader to whom an absent side reads as the empty set
+        // it is. Under the lock of that side.
+        ZELPH_FORCE_INLINE const adjacency_set* left_of(const Node n) const
+        {
+            const node_entry* const entry = entry_of(n);
+            return entry == nullptr ? nullptr : &entry->left;
+        }
+        ZELPH_FORCE_INLINE const adjacency_set* right_of(const Node n) const
+        {
+            const node_entry* const entry = entry_of(n);
+            return entry == nullptr ? nullptr : &entry->right;
+        }
+
+        // Calls `f` with each value node, in the order of the sequence
+        // numbers. Under the left lock at least.
+        template <typename F>
+        void for_each_value_node(F&& f) const
+        {
+            for (std::size_t sequence = 0; sequence < _value_nodes.size(); ++sequence)
+                if (!_value_nodes[sequence].left.is_absent()) f(ValueStore::id_class | static_cast<Node>(sequence));
+        }
+
+        // Gives the value node `id` its entry in the array, present and
+        // empty: the next one, unless a creation that failed took a
+        // sequence number without a node, whose entry is left gone. Under
+        // both locks, held exclusively.
+        void create_value_entry(const Node id)
+        {
+            const auto sequence = static_cast<std::size_t>(id & ValueStore::id_payload);
+            while (_value_nodes.size() <= sequence)
+                _value_nodes.emplace_back(node_entry{adjacency_set::absent(), adjacency_set::absent()});
+            node_entry& entry = _value_nodes[sequence];
+            entry.left        = adjacency_set{};
+            entry.right       = adjacency_set{};
+            ++_value_nodes_live;
         }
 
         // Gives `n` both sides, present and empty. The callers have ensured
         // that `n` lacks a left side; a right side that a partial load read
         // is emptied, so the node begins with no edges, just like every node
-        // created. Under both locks, held exclusively.
+        // created. Under both locks, held exclusively. A value node has its
+        // entry in the array, which literal() alone gives it: an id of that
+        // class reaching this point is refused, and the map stays without
+        // it.
         void create_entry(const Node n)
         {
+            if (is_literal(n)) refuse_value_node_in_map(n);
             const auto [it, inserted] = _nodes.try_emplace(n);
             if (inserted)
             {
@@ -2202,8 +2359,14 @@ namespace zelph::network
         // might already hold the opposite side: a new entry holds the
         // opposite side as absent until it is read too. A side read twice
         // keeps the second reading.
+        //
+        // A side of a value node is refused, and the node map stays without
+        // it: this engine writes no value node into a .bin, since every save
+        // refuses a network that holds one, and it reads none from a file
+        // (refuse_loaded_value_node).
         void load_left(const Node n, adjacency_set&& adj)
         {
+            if (is_literal(n)) refuse_loaded_value_node(n);
             const auto [it, inserted] = _nodes.try_emplace(n);
             if (inserted)
             {
@@ -2218,6 +2381,7 @@ namespace zelph::network
         }
         void load_right(const Node n, adjacency_set&& adj)
         {
+            if (is_literal(n)) refuse_loaded_value_node(n);
             const auto [it, inserted] = _nodes.try_emplace(n);
             if (inserted)
             {
@@ -2229,6 +2393,18 @@ namespace zelph::network
                 --_absent_right;
             }
             it->second.right = std::move(adj);
+        }
+
+        // The refusals of create_entry, load_left and load_right, out of
+        // their way.
+        [[noreturn]] static void refuse_value_node_in_map(const Node n)
+        {
+            throw std::logic_error("Network: node " + std::to_string(n) + " is of the class of value nodes, whose adjacency lies in the array of value nodes, and only Network::literal creates one");
+        }
+        [[noreturn]] static void refuse_loaded_value_node(const Node n)
+        {
+            throw std::runtime_error("The file holds node " + std::to_string(n) + ", whose id is of the class of value nodes (literals): this engine stores no value node in a .bin "
+                                                                                  "and reads none from one.");
         }
 
         // Sizes the node map before a load inserts `requested` entries
@@ -2423,14 +2599,18 @@ namespace zelph::network
         std::atomic<bool> _values_awake{false};
 
         // Every value node forgotten during a load that replaces the
-        // graph: the nodes from the file are not the ones the store
-        // described. Under both adjacency locks, held exclusively. A store
-        // that took no value node remains unchanged.
+        // graph, its entry in the array of value nodes included: the nodes
+        // from the file are not the ones the store described. Under both
+        // adjacency locks, held exclusively. A store that took no value
+        // node remains unchanged, and so does the array, which holds an
+        // entry only once the store has taken a value.
         void clear_values()
         {
             if (!_values_awake.load(std::memory_order_acquire)) return;
             std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
             _values.clear();
+            _value_nodes      = value_node_array();
+            _value_nodes_live = 0;
             _values_awake.store(false, std::memory_order_release);
         }
 

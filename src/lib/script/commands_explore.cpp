@@ -635,7 +635,7 @@ namespace zelph::console
         size_t displayed = 0;
         for (auto it = view.begin(); it != view.end() && displayed < count; ++it, ++displayed)
         {
-            display_node_details(it->first, false);
+            display_node_details(*it, false);
         }
 
         _n->out_stream() << "Displayed " << displayed << " nodes." << std::endl;

@@ -339,7 +339,7 @@ Node Zelph::node_of_name(const std::string& name, const std::string& lang)
     return new_node;
 }
 
-bool Zelph::exists(uint64_t nd) const
+ZELPH_FORCE_INLINE bool Zelph::exists(uint64_t nd) const
 {
     return _pImpl->exists(nd);
 }
@@ -677,12 +677,12 @@ void Zelph::advance_content_epoch()
     content_epoch_counter.fetch_add(1, std::memory_order_acq_rel);
 }
 
-std::size_t Zelph::left_count(const Node b) const
+ZELPH_FORCE_INLINE std::size_t Zelph::left_count(const Node b) const
 {
     return _pImpl->left_count_of(b);
 }
 
-std::size_t Zelph::right_count(const Node b) const
+ZELPH_FORCE_INLINE std::size_t Zelph::right_count(const Node b) const
 {
     return _pImpl->right_count_of(b);
 }
@@ -743,7 +743,7 @@ adjacency_set Zelph::get_facts_of_predicate(const Node relation) const
     return facts;
 }
 
-bool Zelph::has_left_edge(Node b, Node a) const
+ZELPH_FORCE_INLINE bool Zelph::has_left_edge(Node b, Node a) const
 {
     return _pImpl->has_left_edge(b, a);
 }
@@ -757,7 +757,7 @@ void Zelph::set_threads(const unsigned count)
 #endif
 }
 
-bool Zelph::has_right_edge(Node a, Node b) const
+ZELPH_FORCE_INLINE bool Zelph::has_right_edge(Node a, Node b) const
 {
     return _pImpl->has_right_edge(a, b);
 }
@@ -2693,7 +2693,7 @@ bool Zelph::holds_only_core() const
 
 Zelph::AllNodeView Zelph::get_all_nodes_view() const
 {
-    return AllNodeView(_pImpl->_nodes);
+    return AllNodeView(_pImpl->_nodes, _pImpl->_value_nodes);
 }
 
 Zelph::LangNodeView Zelph::get_lang_nodes_view(const std::string& lang) const

@@ -294,7 +294,7 @@ An IRI written in a script constitutes a distinct node: the node named by the fu
 
 - `.stat` – Show network statistics (nodes, RAM usage, name entries, languages, rules, facts with multiple objects)
 - `.explain [<fact>] [depth]` – Reconstruct why a fact holds (proof tree; no arg: last output, 0 = unlimited depth); alias: `.why`
-- `.list <count>` – List first N existing nodes (internal map order, with details)
+- `.list <count>` – List first N existing nodes (internal order, [value nodes](rdf-spec/literals.md) last, with details)
 - `.clist <count>` – List first N nodes named in current language (sorted by ID if feasible)
 - `.node [<name|id|fact>]` – Show detailed node information; defaults to last output node
 - `.out <name|id|fact> [count]` – List details of outgoing connected nodes (default 20)

@@ -58,6 +58,8 @@ The value store ([Literals](literals.md#the-value-store)) is saved as a distinct
 
 The value section is not yet implemented, so today a `.bin` file contains no value node. Every save operation refuses a network that holds one, before opening its target: `.save`, `.save-predicates` regardless of the predicates, `zelph/save`, `zelph_save`, and `Engine::save`. The message names the number of value nodes and says that the file would hold their statements without their lexical forms, datatypes, and tags. A load replaces the graph and, with it, the value store, so the loaded network holds no value node and begins numbering its own from scratch.
 
+Today, a load refuses a file as soon as an adjacency chunk that it reads holds an entry for an id of the class of value nodes, with a message that names the id. Such a file comes from a writer other than this engine, and its value nodes have no place yet: the node map takes none ([The Value Store](literals.md#the-value-store)), and the dense array can take them only up to the literal counter, which the header does not hold yet ([Records in the Header](#records-in-the-header)). The test applies to the node of an entry, in the chunks that the load reads: a file in which such an id stands solely among the neighbours of other nodes is loaded, and so is a file whose entries for such ids lie in chunks that a `.load-partial` leaves out. The refusal comes while the chunks are read, when the network of the session has already been discarded; the message says so and names `.new` as the way to start over. A refusal ahead of that point leaves the network intact ([Binary Data Files](../binaries.md#selector-reference)).
+
 ### Records in the Header
 
 | Record | Content | Why |

@@ -41,16 +41,6 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <utility>
 #include <vector>
 
-// Keeps a function out of line: the half of a reader that the hot path invokes
-// solely in the rare state, and which would otherwise grow the reader that
-// every call pays for. Written per compiler, as MSVC is unaware of the GNU
-// attribute.
-#if defined(_MSC_VER) && !defined(__clang__)
-    #define ZELPH_NOINLINE __declspec(noinline)
-#else
-    #define ZELPH_NOINLINE [[gnu::noinline]]
-#endif
-
 using namespace zelph::network;
 
 namespace

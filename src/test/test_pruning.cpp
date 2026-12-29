@@ -3494,7 +3494,7 @@ namespace
         std::set<zelph::network::Node> out;
         const auto                     view = graph->get_all_nodes_view();
         for (auto it = view.begin(); it != view.end(); ++it)
-            out.insert(it->first);
+            out.insert(*it);
         return out;
     }
 

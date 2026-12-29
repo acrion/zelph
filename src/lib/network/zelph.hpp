@@ -160,44 +160,55 @@ namespace zelph::network
             adjacency_set objects;
         };
 
-        // Each node, in the sequence defined by the node map. An entry of
-        // which a partial load read solely the right side is not
-        // considered a node, as exists() says (see node_entry).
+        // Each node: those of the node map in its sequence, then the value
+        // nodes in the sequence of their numbers (value_node_array). An
+        // entry of which a partial load read solely the right side is not
+        // considered a node, as exists() says (see node_entry), and neither
+        // is the entry of a value node that is gone.
         class AllNodeView
         {
         private:
-            const node_map& _nodes;
+            const node_map&         _nodes;
+            const value_node_array& _values;
 
         public:
             class iterator
             {
             public:
-                iterator(node_map::const_iterator it, node_map::const_iterator end) : _it(it), _end(end) { skip_absent(); }
-                const node_map::value_type& operator*() const { return *_it; }
-                const node_map::value_type* operator->() const { return &*_it; }
-                iterator&                   operator++()
+                iterator(node_map::const_iterator it, node_map::const_iterator end, const value_node_array& values, const std::size_t value)
+                    : _it(it), _end(end), _values(&values), _value(value) { skip_absent(); }
+                Node      operator*() const { return _it != _end ? _it->first : ValueStore::id_class | static_cast<Node>(_value); }
+                iterator& operator++()
                 {
-                    ++_it;
+                    if (_it != _end)
+                        ++_it;
+                    else
+                        ++_value;
                     skip_absent();
                     return *this;
                 }
-                bool operator==(const iterator& other) const { return _it == other._it; }
-                bool operator!=(const iterator& other) const { return _it != other._it; }
+                bool operator==(const iterator& other) const { return _it == other._it && _value == other._value; }
+                bool operator!=(const iterator& other) const { return !(*this == other); }
 
             private:
                 void skip_absent()
                 {
                     while (_it != _end && _it->second.left.is_absent())
                         ++_it;
+                    if (_it != _end) return;
+                    while (_value < _values->size() && (*_values)[_value].left.is_absent())
+                        ++_value;
                 }
                 node_map::const_iterator _it;
                 node_map::const_iterator _end;
+                const value_node_array*  _values;
+                std::size_t              _value;
             };
 
-            explicit AllNodeView(const node_map& nodes) : _nodes(nodes) {}
-            iterator begin() const { return {_nodes.begin(), _nodes.end()}; }
-            iterator end() const { return {_nodes.end(), _nodes.end()}; }
-            // Usage: for (auto it = view.begin(); it != view.end(); ++it) { Node nd = it->first; }
+            AllNodeView(const node_map& nodes, const value_node_array& values) : _nodes(nodes), _values(values) {}
+            iterator begin() const { return {_nodes.begin(), _nodes.end(), _values, 0}; }
+            iterator end() const { return {_nodes.end(), _nodes.end(), _values, _values.size()}; }
+            // Usage: for (auto it = view.begin(); it != view.end(); ++it) { Node nd = *it; }
         };
 
         class LangNodeView

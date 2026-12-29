@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <doctest/doctest.h>
 
+#include "directory_rewrite.hpp"
 #include "network/reasoning.hpp"
 #include "network/value_store.hpp"
 #include "string/iri.hpp"
@@ -411,8 +412,9 @@ TEST_CASE("value nodes: a lexical form keeps every byte, a zero byte included")
 // Sequence numbers are drawn from the value store's counter and never from the
 // node counter: a session assigns numbers to its named nodes just as it does
 // without value nodes, and the work of a run depends on this numbering. The
-// first value node of a datatype also brings the datatype's node, which is a
-// named node, so both sessions create one value node before comparison.
+// session it is compared to creates no literal, so an id that is taken with
+// the first literal of a network alone shows too: that literal wakes the value
+// store and brings the module rdf.
 TEST_CASE("value nodes: creating one takes no id from the node counter")
 {
     Node plain_next = 0;
@@ -420,7 +422,6 @@ TEST_CASE("value nodes: creating one takes no id from the node counter")
         zelph::io::OutputCollector  collector;
         zelph::console::Interactive plain(collector.sink());
         plain.process("a p b");
-        plain.graph()->literal("v", xsd_string);
         plain_next = plain.graph()->node("c");
     }
 
@@ -950,6 +951,348 @@ x p ,v
     }
 }
 
+// --- the adjacency ---------------------------------------------------------------
+
+// The facts a value node takes part in stand in an array of their own,
+// indexed by its sequence number, and not in the node map that holds every
+// other node: an entry there costs a key and a share of a bucket array that
+// doubles in a single step once it is full enough (rdf-spec/costs.md). A
+// value node therefore leaves the map as it is, also once statements hold
+// it, and the graph counts it all the same.
+TEST_CASE("value nodes: a value node has no entry in the node map, and the graph counts it")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process("x p y");
+
+    const std::size_t entries = graph->node_map_state().entries;
+    const Node        nodes   = graph->count();
+
+    interactive.process(def_literal("v", "v", xsd_string));
+    interactive.process(def_literal("w", "w", lang_string, "de"));
+    const Node v = graph->find_literal("v", xsd_string);
+    const Node w = graph->find_literal("w", lang_string, "de");
+    REQUIRE(v != 0);
+    REQUIRE(w != 0);
+    CHECK(graph->exists(v));
+    CHECK(graph->exists(w));
+    CHECK(graph->node_map_state().entries == entries);
+    CHECK(graph->count() == nodes + 2);
+
+    // Each statement adds its own node to the map, and nothing for the
+    // value node it holds, as its object or as its subject.
+    interactive.process("x p ,v");
+    interactive.process(",w p y");
+    CHECK(graph->node_map_state().entries == entries + 2);
+    CHECK(graph->count() == nodes + 4);
+    CHECK(answer_of(collector, interactive, "X p ,v") == "x p \"v\"^^xsd:string");
+    CHECK(answer_of(collector, interactive, ",w p Y") == "\"w\"@de p y");
+
+    collector.clear();
+    interactive.process(".stat");
+    CHECK(any_output_contains(collector, "Nodes: " + std::to_string(nodes + 4)));
+}
+
+// The degree of a node is the size of its adjacency, each side read by
+// itself. The edges of a value node stand in the array: sought in the node
+// map, they would be missing, and the answer would be 0, as for a node that
+// does not exist.
+TEST_CASE("value nodes: zelph/degree counts the edges of a value node, on either side")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(def_literal("v", "v", xsd_string));
+    CHECK(janet_value(collector, interactive, "[(zelph/degree v :in) (zelph/degree v :out) (zelph/degree v)]") == "(0 0 0)");
+
+    // A node points to each statement whose subject or object it is, and a
+    // statement points back to its subject alone.
+    interactive.process("x p ,v");
+    CHECK(janet_value(collector, interactive, "[(zelph/degree v :in) (zelph/degree v :out) (zelph/degree v)]") == "(0 1 1)");
+    interactive.process(",v p a");
+    CHECK(janet_value(collector, interactive, "[(zelph/degree v :in) (zelph/degree v :out) (zelph/degree v)]") == "(1 2 3)");
+}
+
+// A path condition walks from node to node along the statements that hold
+// them, and it reads the statements of a node from that node's adjacency. A
+// value node stands in a path like any atom, in its middle and at either
+// end: sought in the node map, its statements would be missing, and each
+// path would end at the first value node it reaches.
+TEST_CASE("value nodes: a path condition walks across a value node, forward and backward")
+{
+    run_both_modes([](auto& collector, auto& interactive)
+                   {
+        interactive.process(def_literal("v", "v", xsd_string));
+        interactive.process("x p ,v");
+        interactive.process(",v p a");
+
+        const auto answers = [&](const std::string& query)
+        {
+            collector.clear();
+            interactive.process(query);
+            const std::vector<std::string> all = collect_answers(collector);
+            return std::set<std::string>(all.begin(), all.end());
+        };
+        CHECK(answers("x p⁺ X") == std::set<std::string>{"x p⁺ \"v\"^^xsd:string", "x p⁺ a"});
+        CHECK(answers("X p⁺ a") == std::set<std::string>{"\"v\"^^xsd:string p⁺ a", "x p⁺ a"});
+        CHECK(answers("X p⁺ ,v") == std::set<std::string>{"x p⁺ \"v\"^^xsd:string"});
+        CHECK(answers(",v p⁺ X") == std::set<std::string>{"\"v\"^^xsd:string p⁺ a"}); });
+}
+
+// A removal takes the edges of the removed node from each of its
+// neighbours, and the edges of a value node among them stand in the array.
+// Left there, an edge would point at a statement that is gone: the value
+// node would still read as a part of it, and outlive the .cleanup that
+// removes a node without facts.
+TEST_CASE("value nodes: a removed statement leaves no edge in the value nodes it held")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(def_literal("v", "v", xsd_string));
+    interactive.process(def_literal("w", "w", xsd_string));
+    interactive.process("x p ,v");
+    interactive.process(",w p x");
+
+    const Node v          = graph->find_literal("v", xsd_string);
+    const Node w          = graph->find_literal("w", xsd_string);
+    const Node x          = graph->get_node("x");
+    const Node p          = graph->get_node("p");
+    const Node as_object  = Zelph::create_hash(p, x, {v});
+    const Node as_subject = Zelph::create_hash(p, w, {x});
+    REQUIRE(graph->exists(as_object));
+    REQUIRE(graph->exists(as_subject));
+    CHECK(graph->get_right(v).count(as_object) == 1);
+    CHECK(graph->get_right(w).count(as_subject) == 1);
+    CHECK(graph->get_left(w).count(as_subject) == 1);
+
+    interactive.process(".remove " + std::to_string(as_object));
+    interactive.process(".remove " + std::to_string(as_subject));
+    CHECK_FALSE(graph->exists(as_object));
+    CHECK_FALSE(graph->exists(as_subject));
+
+    CHECK(graph->exists(v));
+    CHECK(graph->exists(w));
+    CHECK(graph->get_right(v).empty());
+    CHECK(graph->get_left(v).empty());
+    CHECK(graph->get_right(w).empty());
+    CHECK(graph->get_left(w).empty());
+
+    interactive.process(".cleanup");
+    CHECK_FALSE(graph->exists(v));
+    CHECK_FALSE(graph->exists(w));
+    CHECK(graph->literal_count() == 0);
+}
+
+// The other direction: a value node goes while a statement holds it. Every
+// removal of a session takes the statements along with the node, so none
+// leaves such a statement behind. A program that works with a Network
+// directly removes one node at a time, and a statement that stays then loses
+// its edges to the node, whichever kind of node that is. Left there, an edge
+// would name a node that is gone.
+TEST_CASE("value nodes: a statement loses its edges to a value node that is removed while it holds it")
+{
+    zelph::network::Network net;
+    const Node              x       = net.create();
+    const Node              p       = net.create();
+    const Node              object  = net.literal("object", xsd_string, "");
+    const Node              subject = net.literal("subject", xsd_string, "");
+
+    bool       foreign       = false;
+    const Node holds_object  = net.insert_fact_single_object_trusted(x, p, object, foreign);
+    const Node holds_subject = net.insert_fact_single_object_trusted(subject, p, x, foreign);
+
+    // A statement points to its subject and its predicate, and its subject
+    // and its object point to it.
+    const auto edges = [](const zelph::network::adjacency_set& set)
+    { return std::set<Node>(set.begin(), set.end()); };
+    REQUIRE(edges(net.get_right(holds_object)) == std::set<Node>{x, p});
+    REQUIRE(edges(net.get_left(holds_object)) == std::set<Node>{x, object});
+    REQUIRE(edges(net.get_right(holds_subject)) == std::set<Node>{subject, p});
+    REQUIRE(edges(net.get_left(holds_subject)) == std::set<Node>{subject, x});
+
+    net.remove(object);
+    net.remove(subject);
+    CHECK_FALSE(net.exists(object));
+    CHECK_FALSE(net.exists(subject));
+
+    CHECK(edges(net.get_right(holds_object)) == std::set<Node>{x, p});
+    CHECK(edges(net.get_left(holds_object)) == std::set<Node>{x});
+    CHECK(edges(net.get_right(holds_subject)) == std::set<Node>{p});
+    CHECK(edges(net.get_left(holds_subject)) == std::set<Node>{x});
+}
+
+// A name merge folds one node into another and rebuilds every statement
+// that holds the folded node, since the id of a statement is the hash of
+// its parts. A rebuilt statement over a value node moves the value node's
+// edges from the statement that goes to the one that replaces it, and
+// none may stay behind with the statement that is gone.
+TEST_CASE("value nodes: a statement that a name merge rebuilds takes the edges of its value node along")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(def_literal("v", "v", xsd_string));
+    interactive.process(",v p x");
+    interactive.process("x q ,v");
+    interactive.process("y r z");
+
+    const Node v           = graph->find_literal("v", xsd_string);
+    const Node x           = graph->get_node("x");
+    const Node y           = graph->get_node("y");
+    const Node p           = graph->get_node("p");
+    const Node q           = graph->get_node("q");
+    const Node old_subject = Zelph::create_hash(p, v, {x});
+    const Node old_object  = Zelph::create_hash(q, x, {v});
+    REQUIRE(graph->exists(old_subject));
+    REQUIRE(graph->exists(old_object));
+
+    // The node named `x` is folded into `y`, which carries the name from
+    // then on.
+    interactive.process(".name y x");
+    REQUIRE(graph->get_node("x") == y);
+
+    const Node new_subject = Zelph::create_hash(p, v, {y});
+    const Node new_object  = Zelph::create_hash(q, y, {v});
+    CHECK_FALSE(graph->exists(old_subject));
+    CHECK_FALSE(graph->exists(old_object));
+    CHECK(graph->exists(new_subject));
+    CHECK(graph->exists(new_object));
+
+    // The edges leaving the value node lead to the statements that hold it,
+    // and an edge arrives from the one whose subject it is.
+    const auto edges = [](const zelph::network::adjacency_set& set)
+    { return std::set<Node>(set.begin(), set.end()); };
+    CHECK(edges(graph->get_right(v)) == std::set<Node>{new_subject, new_object});
+    CHECK(edges(graph->get_left(v)) == std::set<Node>{new_subject});
+    CHECK(answer_of(collector, interactive, ",v p X") == "\"v\"^^xsd:string p x");
+    CHECK(answer_of(collector, interactive, "X q ,v") == "x q \"v\"^^xsd:string");
+}
+
+// An edge that leaves a value node leads to a statement that holds it. The
+// weight store has an entry only for an edge that was given a weight. Whether
+// any other edge is there, which then has the weight 1, is read from the
+// adjacency of the node it leaves, here from the array. Sought in the node
+// map, the edge would be missing: it would have no weight and take none, and
+// a merge would give the edge to the rebuilt statement the probability 0.
+TEST_CASE("value nodes: an edge that leaves a value node has a weight, and a rebuilt statement keeps it")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(def_literal("v", "v", xsd_string));
+    interactive.process("x p ,v");
+    interactive.process("y r z");
+    const Node v = graph->find_literal("v", xsd_string);
+    const Node y = graph->get_node("y");
+    const Node p = graph->get_node("p");
+
+    // `x` names the node of `y` once the merge is done, so the same
+    // expression then asks for the edge to the rebuilt statement.
+    const std::string weight = "(zelph/weight v (zelph/fact \"x\" \"p\" v))";
+    CHECK(janet_value(collector, interactive, weight) == "1");
+    CHECK(janet_value(collector, interactive, "(zelph/weight v (zelph/fact \"y\" \"r\" \"z\"))") == "nil");
+
+    std::string expected;
+    SUBCASE("an edge that was given no weight")
+    {
+        expected = "1";
+    }
+    SUBCASE("an edge that zelph/set-weight gave one")
+    {
+        CHECK_NOTHROW(interactive.process("%(zelph/set-weight v (zelph/fact \"x\" \"p\" v) 0.75)"));
+        expected = "0.75";
+        CHECK(janet_value(collector, interactive, weight) == expected);
+    }
+
+    interactive.process(".name y x");
+    REQUIRE(graph->get_node("x") == y);
+    REQUIRE(graph->exists(Zelph::create_hash(p, y, {v})));
+    CHECK(janet_value(collector, interactive, weight) == expected);
+}
+
+// A synapse needs no edge, only two nodes that exist, and any node can be a
+// neuron. A value node is one at either end: sought in the node map, it
+// would be refused as a node that does not exist.
+TEST_CASE("value nodes: a synapse begins and ends at a value node as at any other")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(def_literal("v", "v", xsd_string));
+    CHECK_NOTHROW(interactive.process("%(zelph/nn-connect v \"n\" 0.25)"));
+    CHECK_NOTHROW(interactive.process("%(zelph/nn-connect \"n\" v 0.5)"));
+    CHECK(janet_value(collector, interactive, "(zelph/weight v \"n\")") == "0.25");
+    CHECK(janet_value(collector, interactive, "(zelph/weight \"n\" v)") == "0.5");
+}
+
+// `.list` reads every node through the view of all nodes, and a value node
+// is one of them although the node map does not hold it. The view gives
+// each node once, as many as the graph counts, and no value node that is
+// gone. The value nodes come behind all others, in the order in which they
+// were created, as the help of `.list` says.
+TEST_CASE("value nodes: the view of all nodes holds each value node once, and none that is gone")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(def_literal("held", "held", xsd_string));
+    interactive.process(def_literal("unheld", "unheld", xsd_string));
+    interactive.process("x p ,held");
+    const Node held   = graph->find_literal("held", xsd_string);
+    const Node unheld = graph->find_literal("unheld", xsd_string);
+
+    const auto listed = [graph]
+    {
+        std::vector<Node> nodes;
+        const auto        view = graph->get_all_nodes_view();
+        for (auto it = view.begin(); it != view.end(); ++it)
+            nodes.push_back(*it);
+        return nodes;
+    };
+
+    std::vector<Node> nodes = listed();
+    CHECK(nodes.size() == graph->count());
+    CHECK(std::count(nodes.begin(), nodes.end(), held) == 1);
+    CHECK(std::count(nodes.begin(), nodes.end(), unheld) == 1);
+    CHECK(std::count(nodes.begin(), nodes.end(), graph->get_node("x")) == 1);
+    const auto first_value = std::find_if(nodes.begin(), nodes.end(), [](const Node n)
+                                          { return Zelph::is_literal(n); });
+    CHECK(std::vector<Node>(first_value, nodes.end()) == std::vector<Node>{held, unheld});
+
+    interactive.process(".cleanup");
+    REQUIRE_FALSE(graph->exists(unheld));
+    nodes = listed();
+    CHECK(nodes.size() == graph->count());
+    CHECK(std::count(nodes.begin(), nodes.end(), held) == 1);
+    CHECK(std::count(nodes.begin(), nodes.end(), unheld) == 0);
+}
+
+// The node map receives its entries on four paths, and literal() gives a
+// value node its entry in the array. create_entry, load_left and load_right
+// take the id they are given and refuse the class of value nodes. The fourth
+// path, insert_fact_single_object_trusted, adds the node of the statement it
+// writes and no other, and that is a hash. A program that works with a
+// Network directly can hand create() any id, a value node's among them: the
+// map refuses the class, so a lookup that finds a value node in the array
+// never meets another one in the map. A value node that the array holds is
+// found as any node is.
+TEST_CASE("value nodes: the node map refuses an id of the class of value nodes")
+{
+    zelph::network::Network net;
+    const Node              id = value_class | 7;
+    CHECK_THROWS_AS(net.create(id), std::logic_error);
+    CHECK_THROWS_AS(net.find_or_create(id), std::logic_error);
+    CHECK(net.node_map_state().entries == 0);
+    CHECK_FALSE(net.exists(id));
+
+    const Node v = net.literal("v", xsd_string, "");
+    CHECK(net.exists(v));
+    CHECK(net.find_or_create(v) == v);
+    CHECK_THROWS_WITH_AS(net.create(v), doctest::Contains("already in use"), std::runtime_error);
+    CHECK(net.node_map_state().entries == 0);
+    CHECK(net.count() == 1);
+}
+
 // --- refusals --------------------------------------------------------------------
 
 // A value node is located through its content and through nothing else.
@@ -1155,6 +1498,28 @@ TEST_CASE("value nodes: the help of .name, .run and .run-export names the value 
     interactive.process(".help .run-export");
     CHECK(any_output_contains(collector, R"json({"literal":{"lexical":"<text>","datatype":"<IRI>","lang":"<tag>"}})json"));
     CHECK(any_output_contains(collector, "null for the tag of a literal that has none."));
+}
+
+// Two further commands treat a value node differently because the node map
+// has no entry for it: `.list` shows it behind all other nodes, and the load
+// factor that `.node-map-load-factor` sets does not concern it. The overview
+// has a line of its own for `.list`.
+TEST_CASE("value nodes: the help of .list and .node-map-load-factor sets the value nodes apart")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    interactive.process(".help .list");
+    CHECK(any_output_contains(collector, "The value nodes, the nodes of literals, come last"));
+
+    collector.clear();
+    interactive.process(".help");
+    CHECK(any_output_contains(collector, "List first N existing nodes (internal order, value nodes last, with details)"));
+
+    collector.clear();
+    interactive.process(".help .node-map-load-factor");
+    CHECK(any_output_contains(collector, "The node map holds one entry per node, except"));
+    CHECK(any_output_contains(collector, "for a value node, the node of a literal, which has none."));
 }
 
 // A statement, a list, and a set print a value node inside them just as they
@@ -1382,6 +1747,7 @@ TEST_CASE("value nodes: .cleanup removes a value node that no statement holds, a
     const Node subject = graph->literal("subject", xsd_string);
     graph->fact(subject, graph->node("p"), {graph->node("x")});
     CHECK(graph->literal_count() == 3);
+    const Node nodes = graph->count();
 
     interactive.process(".cleanup");
 
@@ -1394,6 +1760,9 @@ TEST_CASE("value nodes: .cleanup removes a value node that no statement holds, a
     CHECK_FALSE(graph->literal_parts(unheld).has_value());
     CHECK(graph->find_literal("unheld", xsd_string) == 0);
     CHECK(graph->literal_count() == 2);
+    // The removed value node is the only node without facts, and the graph
+    // no longer counts it.
+    CHECK(graph->count() == nodes - 1);
 
     SUBCASE("the same content gets a new node, and no sequence number is given twice")
     {
@@ -1401,8 +1770,10 @@ TEST_CASE("value nodes: .cleanup removes a value node that no statement holds, a
         CHECK(again != unheld);
         CHECK(again == (value_class | 3));
         CHECK(graph->exists(again));
+        CHECK_FALSE(graph->exists(unheld));
         CHECK(parts_of(graph, again).lexical == "unheld");
         CHECK(graph->literal_count() == 3);
+        CHECK(graph->count() == nodes);
     }
 
     SUBCASE("an id whose text is gone prints as a form that is no literal")
@@ -1550,6 +1921,7 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
     auto* const                 graph = interactive.graph();
     interactive.process("a p b");
     interactive.process(".save " + file.string());
+    const Node nodes = graph->count();
 
     // The store learns rdf:langString as its first datatype, and
     // registers the tags en and de in that order.
@@ -1571,6 +1943,7 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
     CHECK(graph->find_literal("third", xsd_string) == 0);
     CHECK_FALSE(graph->literal_parts(first).has_value());
     CHECK(answer_of(collector, interactive, "a p X") == "a p b");
+    CHECK(graph->count() == nodes);
 
     SUBCASE("the loaded network numbers its value nodes from the start, in tables of its own")
     {
@@ -1590,6 +1963,7 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
         CHECK(plain == (value_class | 3));
         CHECK(english == (value_class | 4));
         CHECK(graph->literal_count() == 5);
+        CHECK(graph->count() == nodes + 5);
 
         CHECK(parts_of(graph, one).datatype == "http://example.org/first");
         CHECK(parts_of(graph, one).lang.empty());
@@ -1607,6 +1981,63 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
         CHECK(graph->find_literal("other", xsd_string) == plain);
         CHECK(graph->find_literal("another", lang_string, "en") == english);
     }
+}
+
+// No file of this engine holds a value node: every save refuses a network
+// that holds one. A file whose adjacency holds an id of that class comes
+// from another writer, such as an engine that stores the value section,
+// whose statements over value nodes stand in the adjacency sections as all
+// statements do (rdf-spec/storage.md). The node map takes no value node
+// from such a file: the load is refused at the first entry of one. The test
+// writes the file from a saved network, with the id of a named node replaced
+// by one of the class. Such a node has an entry on both sides, and each side
+// refuses it by itself: a complete load meets it on the left side, which it
+// reads first, and only a load that leaves this side out meets it on the
+// right.
+TEST_CASE("value nodes: a load refuses a file whose adjacency holds a value node")
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_saved_for_rewrite.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_in_adjacency.bin";
+    fs::remove(saved);
+    fs::remove(written);
+
+    constexpr Node value = value_class | 5;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process("a p b");
+        interactive.process(".save " + saved.string());
+        const Node b = interactive.graph()->get_node("b");
+        REQUIRE(b != 0);
+        rewrite_adjacency(saved, written, [b](const Node id)
+                          { return id == b ? value : id; });
+    }
+    fs::remove(saved);
+
+    std::string load;
+    SUBCASE("on the left side")
+    {
+        load = ".load " + written.string();
+    }
+    SUBCASE("on the right side")
+    {
+        load = ".load-partial " + written.string() + " left=none";
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process("c q d");
+    CHECK_THROWS_WITH(interactive.process(load),
+                      doctest::Contains("The file holds node " + std::to_string(value) + ", whose id is of the class of value nodes (literals): this engine stores no value node in a .bin and reads none from one. "
+                                                                                         "The previous network was already discarded -- use .new to start over"));
+    fs::remove(written);
+
+    // The chunks are read once the network of the session is gone, so the
+    // refusal comes too late to keep it, as the message says.
+    CHECK(graph->get_node("c") == 0);
+    CHECK_FALSE(graph->exists(value));
+    CHECK(graph->literal_count() == 0);
 }
 
 // --- threads ---------------------------------------------------------------------

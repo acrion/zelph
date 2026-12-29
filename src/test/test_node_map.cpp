@@ -49,14 +49,15 @@ using namespace zelph::test;
 // ---------------------------------------------------------------------------
 // The expense of the node map, and how a load builds it.
 //
-// The node map holds one entry for each node within a bucket array that
-// expands by doubling when the number of entries exceeds its capacity. Two
-// values determine the RAM usage of a large network: at 2^31 buckets, the
-// array takes 16 GiB, and its last doubling adds an additional 16 GiB in a
-// single step, occurring at entry 1,717,986,945 under ankerl's default load
-// factor. The policy is a pure function (node_map_sizing.hpp) and is pinned
-// here directly, encompassing the 2^31 and 2^32 regions: no test can build a
-// map that large, only the arithmetic that decides it.
+// The node map holds one entry for each node except a value node, whose
+// adjacency lies in an array of its own (test_value_nodes.cpp), and a bucket
+// array that expands by doubling when the number of entries exceeds its
+// capacity. Two values determine the RAM usage of a large network: at 2^31
+// buckets, the array takes 16 GiB, and its last doubling adds an additional
+// 16 GiB in a single step, occurring at entry 1,717,986,945 under ankerl's
+// default load factor. The policy is a pure function (node_map_sizing.hpp)
+// and is pinned here directly, encompassing the 2^31 and 2^32 regions: no
+// test can build a map that large, only the arithmetic that decides it.
 //
 // Previously, a load inserted into a map of the size the session left, which
 // doubled whenever the entries outgrew it and re-placed all entries inserted

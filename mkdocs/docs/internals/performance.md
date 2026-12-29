@@ -168,7 +168,7 @@ it was before this project.
 
 `Network::ReadScope` acquires both adjacency locks in shared mode (left
 before right — the writer order of `connect()`) and hands out _references_
-into the node map for its lifetime, replacing sequences of `get_right`/`get_left`
+into the node map and the array of value nodes for its lifetime, replacing sequences of `get_right`/`get_left`
 calls that each paid a rwlock pair plus a full `adjacency_set` copy. Its
 hard rules are absolute for any code running under a live scope: never write
 to the network, never take another network lock (no nested scope), and never

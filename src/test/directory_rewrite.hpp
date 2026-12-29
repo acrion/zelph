@@ -202,6 +202,58 @@ namespace zelph::test
         out.write(reinterpret_cast<const char*>(behind_header.begin() + directory), static_cast<std::streamsize>(behind_header.size() - directory));
     }
 
+    // Writes the network from `from` to `to` as write_without_directory does,
+    // with every node id in its adjacency chunks passed through `change`, as a
+    // node of the entry and as a neighbour: ids that a writer other than the
+    // engine puts there. A packed chunk changes its length with its ids, which
+    // a file holds only without a directory. The sections behind the
+    // adjacency, the names among them, remain as they were.
+    inline void rewrite_adjacency(const std::filesystem::path& from, const std::filesystem::path& to, const std::function<std::uint64_t(std::uint64_t)>& change)
+    {
+        const std::filesystem::path flat = to.string() + ".without-directory";
+        write_without_directory(from, flat);
+
+        std::vector<kj::byte> bytes;
+        {
+            std::ifstream in(flat, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        std::filesystem::remove(flat);
+
+        kj::ArrayInputStream          input(kj::arrayPtr(bytes.data(), bytes.size()));
+        kj::VectorOutputStream        written;
+        ::capnp::MallocMessageBuilder header;
+        {
+            ::capnp::PackedMessageReader read(input);
+            header.setRoot(read.getRoot<zelph::network::ZelphImpl>());
+        }
+        ::capnp::writePackedMessage(written, header);
+
+        const auto     impl   = header.getRoot<zelph::network::ZelphImpl>().asReader();
+        const uint32_t chunks = impl.getLeftChunkCount() + impl.getRightChunkCount();
+        for (uint32_t i = 0; i < chunks; ++i)
+        {
+            ::capnp::MallocMessageBuilder chunk;
+            {
+                ::capnp::PackedMessageReader read(input);
+                chunk.setRoot(read.getRoot<zelph::network::AdjChunk>());
+            }
+            for (auto pair : chunk.getRoot<zelph::network::AdjChunk>().getPairs())
+            {
+                pair.setNode(change(pair.getNode()));
+                auto adj = pair.getAdj();
+                for (unsigned j = 0; j < adj.size(); ++j)
+                    adj.set(j, change(adj[j]));
+            }
+            ::capnp::writePackedMessage(written, chunk);
+        }
+
+        const auto    rest = input.tryGetReadBuffer();
+        std::ofstream out(to, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(written.getArray().begin()), static_cast<std::streamsize>(written.getArray().size()));
+        out.write(reinterpret_cast<const char*>(rest.begin()), static_cast<std::streamsize>(rest.size()));
+    }
+
     // The number of bytes the packed header of the network in `file` occupies:
     // the position where its chunk directory or its first chunk begins.
     inline std::size_t header_bytes(const std::filesystem::path& file)
