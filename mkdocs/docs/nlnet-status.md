@@ -10,7 +10,7 @@ Updates are shared here no less than once every two months, and with each releas
 
 - **29 September 2026** · The status page has been published. No subtask is complete yet. Work on proof reconstruction since 8 August 2026 is documented under task 2.
 - **13 November 2026** · No subtask has reached completion. The rule engine has been prepared for the specification of the RDF term mapping (1a); the commits are listed under task 1.
-- **29 December 2026** · No subtask has reached completion. The specification of the RDF term mapping has been written (1a). Blank nodes (1d), IRI nodes, and literals as value nodes (1e) are implemented on the branch `rdf` to the extent that they do not depend on a reader of an RDF syntax; the commits are noted at these subtasks under task 1.
+- **29 December 2026** · No subtask has reached completion. The specification of the RDF term mapping has been written (1a). Blank nodes (1d), IRI nodes, and literals as value nodes (1e) are implemented on the branch `rdf` to the extent that they do not depend on a reader of an RDF syntax; the commits are listed under task 1 and noted at these subtasks.
 
 ## Tasks and Subtasks
 
@@ -46,6 +46,21 @@ The rule engine and its documentation have been prepared for the specification o
 | 2026-11-22 | [`cdddac8`](https://github.com/acrion/zelph/commit/cdddac8b5a31abf8a4c4727b62e9954fe0b4f6fb) | Skip the variable store lookup for closure edges connecting plain atoms |
 | 2026-11-22 | [`a19abd7`](https://github.com/acrion/zelph/commit/a19abd7c6f68292e7a7e3bca811a88c1ae4d4d52) | Size the worker pool by the affinity mask, merge its results in order |
 | 2026-11-22 | [`0124979`](https://github.com/acrion/zelph/commit/0124979f1c69de94e329cd9394137333dbc2a185) | Print each progress step of a prune once for any thread count |
+
+The specification itself and the commits that have since implemented, tested, or corrected parts of it on the branch `rdf` are listed below; those that build the outcome of a subtask are also noted at the corresponding subtask.
+
+| Date | Commit | Change |
+|---|---|---|
+| 2026-11-23 | [`b7c3984`](https://github.com/acrion/zelph/commit/b7c3984c4e764eefcd7bbd67b972b19b45baa754) | Specify the RDF term mapping and correct the claims regarding number items |
+| 2026-11-24 | [`d5100b9`](https://github.com/acrion/zelph/commit/d5100b951935d6fc549c77570b2576cbeb694de6) | Pin the sequential Jacobian’s invariants and tie the page to the guard |
+| 2026-11-24 | [`d41f7a1`](https://github.com/acrion/zelph/commit/d41f7a160f6079f1140d313e5c674854f723cdfc) | Refuse a triple whose predicate is its object on the bulk path as well |
+| 2026-11-26 | [`2b16822`](https://github.com/acrion/zelph/commit/2b16822ed184906aad3c64d306e77d8ae90ac4f6) | Add blank nodes as a class of atoms with ids derived from BLAKE2b |
+| 2026-11-30 | [`0eb9fa0`](https://github.com/acrion/zelph/commit/0eb9fa0a79612edfeec3df8775f5d77b06835feb) | Make the file IRI test independent of the drive on which the tests run |
+| 2026-12-09 | [`33da0bc`](https://github.com/acrion/zelph/commit/33da0bc2ec5ddb43410d3847aae907277147d9e5) | Add IRI nodes with the namespace table, prefixes, and the IRI language |
+| 2026-12-09 | [`9a37ec8`](https://github.com/acrion/zelph/commit/9a37ec84194a711eefd0034c963a16886d77a04d) | Automatically import rdf at the first IRI of a network |
+| 2026-12-09 | [`4affd3b`](https://github.com/acrion/zelph/commit/4affd3b0a642cfedd35db9d89292ac72eda417b0) | Bound the criterion’s instructions outside the allocator and its calls |
+| 2026-12-10 | [`f847847`](https://github.com/acrion/zelph/commit/f847847e37173c63ea1d2890f97ca1764694c4a2) | Add value nodes for RDF literals, found by content in a value store |
+| 2026-12-29 | [`69a0252`](https://github.com/acrion/zelph/commit/69a02522bbaec539da0f6dda1f23a56c95270067) | Keep the adjacency of value nodes in a dense array |
 
 - **1a** (in progress): A specification of the mapping between RDF terms and zelph nodes, published as a documentation page: IRIs, blank nodes, plain literals, language-tagged literals and datatype IRIs, with the round-trip properties each one has and the ones it does not. The specification has been written: [`b7c3984`](https://github.com/acrion/zelph/commit/b7c3984c4e764eefcd7bbd67b972b19b45baa754) adds it on the branch `rdf`, as the pages located under [`mkdocs/docs/rdf-spec/`](https://github.com/acrion/zelph/tree/b7c3984c4e764eefcd7bbd67b972b19b45baa754/mkdocs/docs/rdf-spec). It is published as a documentation page alongside the release that contains it, and only at that point does 1a count as done.
 - **1b** (open): A streaming N-Triples and N-Quads reader, reading gzip and zstd input directly, with the memory behaviour of the existing Wikidata importer: constant memory over an input of arbitrary size.
