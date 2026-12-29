@@ -21,14 +21,11 @@ jobs:
           - os: ubuntu-latest
             name: linux-arm64
             arch: aarch64
-          - os: windows-latest
-            name: windows
-            arch: x86_64
           - os: macos-latest
             name: macos
             arch: arm64
 
-    steps:
+    steps: &release-steps
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
@@ -202,6 +199,22 @@ jobs:
 
           gh release upload ${{ github.event.release.tag_name }} "zelph_${VERSION}_${DEB_ARCH}.deb" --clobber
 
+  # Windows is a job of its own instead of a row of the matrix above, because
+  # `needs` waits for a whole matrix and windows-floor depends on the Windows
+  # build alone. Otherwise a macOS job that gets no runner, or any other row that
+  # fails, would leave the Windows binaries of the release unchecked.
+  release-build-windows:
+    name: Release on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            arch: x86_64
+
+    steps: *release-steps
+
   windows-floor:
     # The floor is checked where the artefact is built, except on Windows: that
     # job compiles with MSVC and has no objdump, so the check registers nowhere.
@@ -209,7 +222,7 @@ jobs:
     # format, and objdump on Linux does. So the artefact travels to the check
     # rather than the check to the artefact.
     name: Instruction set floor of the Windows build
-    needs: release-build
+    needs: release-build-windows
     runs-on: ubuntu-latest
 
     steps:
@@ -242,7 +255,10 @@ jobs:
               status=1
               continue
             fi
-            python3 tools/check_arch_baseline.py "$binary" --floor "$floor" || status=1
+            # --strict: during the build, jump tables are relocated from the
+            # code section (/jumptablerdata, CMakeLists.txt), ensuring that
+            # nothing remains there for the check to interpret as data.
+            python3 tools/check_arch_baseline.py "$binary" --floor "$floor" --strict || status=1
           done
           exit $status
 
