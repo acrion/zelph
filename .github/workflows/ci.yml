@@ -13,7 +13,7 @@ env:
   BUILD_DEB: true
 
 jobs:
-  build:
+  build-linux:
     name: Build on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -26,14 +26,8 @@ jobs:
           - os: ubuntu-latest
             name: linux-arm64
             arch: aarch64
-          - os: windows-latest
-            name: windows
-            arch: x86_64
-          - os: macos-latest
-            name: macos
-            arch: arm64
 
-    steps:
+    steps: &build-steps
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
@@ -190,6 +184,34 @@ jobs:
           name: zelph-deb-${{ matrix.name }}
           path: zelph_*.deb
 
+  # Windows and macOS are jobs of their own instead of rows of the matrix above,
+  # because `needs` waits for a whole matrix and sees one result for all of its
+  # rows. windows-floor depends on the Windows build alone, and deploy-pages has
+  # to tell a macOS build that failed from one that never got a runner.
+  build-windows:
+    name: Build on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            arch: x86_64
+
+    steps: *build-steps
+
+  build-macos:
+    name: Build on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos
+            arch: arm64
+
+    steps: *build-steps
+
   wasm:
     name: WebAssembly Playground
     runs-on: ubuntu-latest
@@ -325,7 +347,7 @@ jobs:
     # format, and objdump on Linux does. So the artefact travels to the check
     # rather than the check to the artefact.
     name: Instruction set floor of the Windows build
-    needs: build
+    needs: build-windows
     runs-on: ubuntu-latest
 
     steps:
@@ -367,9 +389,22 @@ jobs:
 
   deploy-pages:
     name: Deploy GitHub Pages
-    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+    # GitHub gives up on a job that no hosted runner takes, and its result is
+    # `abandoned` then. The documentation of `needs` does not list that value, and
+    # the web interface and the REST API show such a job as cancelled. It says
+    # nothing about the commit, so it does not hold back the site. A macOS build
+    # that fails does, like any other failure.
+    if: >-
+      !cancelled()
+      && github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      && needs.build-linux.result == 'success'
+      && needs.build-windows.result == 'success'
+      && (needs.build-macos.result == 'success' || needs.build-macos.result == 'abandoned')
+      && needs.docs.result == 'success'
     needs:
-      - build
+      - build-linux
+      - build-windows
+      - build-macos
       - docs
     runs-on: ubuntu-latest
 
