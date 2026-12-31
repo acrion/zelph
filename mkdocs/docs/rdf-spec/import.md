@@ -65,7 +65,7 @@ A text in a language that is not selected is dropped, and the report includes it
 
 An import is not atomic. If the reader meets a syntax error, the statements it wrote prior remain in the graph, the report says how many exist and specifies the error’s location, and no list conversion takes place, since the input might be truncated. A `turtle` block differs: its text is parsed completely before any writing occurs.
 
-An import into a network that has been partially loaded is refused unless each naming language it maps into is loaded in both directions – the languages from the namespace table, the IRI language, and the label languages it selects: with an incomplete name index the reader would not find the existing nodes and would create them again. On such a view, steps 3 and 5 do not run ([Collections](collections.md#when-the-step-runs), [Expansion](expansion.md#when-requests-are-answered)).
+An import into a network that has been partially loaded is refused unless each naming language it maps into is loaded in both directions – the languages from the namespace table, the IRI language, and the label languages it selects: with an incomplete name index the reader would not find the existing nodes and would create them again. It is refused as well unless the whole value section is loaded: a view that lacks a chunk of the section creates no value node ([Partial Views](storage.md#partial-views)), so the import would fail at its first new literal. On such a view, steps 3 and 5 do not run ([Collections](collections.md#when-the-step-runs), [Expansion](expansion.md#when-requests-are-answered)).
 
 ## The Import Report
 

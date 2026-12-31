@@ -410,13 +410,18 @@ int32_t zelph_literal(zelph_engine* engine, const char* lexical, const size_t le
 
         // On a thread distinct from the engine's, the node is merely
         // looked up, just as zelph_resolve looks up a name there:
-        // creating it is a write.
+        // creating it is a write. Where the graph creates no value node
+        // at all, the engine's thread refuses the literal as well, and
+        // the refusal is the same on every thread.
         if (std::this_thread::get_id() != engine->owner)
         {
             const zelph::network::Node existing = engine->interactive.graph()->find_literal(form, datatype, tag);
             if (existing == 0)
+            {
+                if (const std::string refusal = engine->interactive.graph()->value_node_refusal(); !refusal.empty()) return fail(ZELPH_RUNTIME_ERROR, refusal);
                 return fail(ZELPH_RUNTIME_ERROR,
                             "zelph_literal: the graph does not hold the value node " + zelph::string::literal_reference(form, datatype, tag) + ", and creating one is main thread only.");
+            }
             *out_node = existing;
             return succeed();
         }

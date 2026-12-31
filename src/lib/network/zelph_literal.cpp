@@ -73,9 +73,12 @@ namespace
     }
 
     // What literal() refuses, upon determining that the lookup found no
-    // node: a node that the graph holds was created from a content that
-    // passed. The tag is the one provided by the caller, in its original
-    // casing, which is how a refusal names it.
+    // node: a node that literal() created was created from a content that
+    // passed. A load enters the content of a value chunk without these
+    // checks, so a node from a file that another program wrote may hold a
+    // content that fails them, and a lookup finds it all the same. The tag
+    // is the one provided by the caller, in its original casing, which is
+    // how a refusal names it.
     void require_literal(const std::string_view lexical, const std::string_view datatype, const std::string_view lang)
     {
         if (!zelph::string::is_absolute_iri(datatype))
@@ -131,6 +134,11 @@ Node Zelph::literal(const std::string_view lexical, const std::string_view datat
     iri_node(datatype, false);
 
     return _pImpl->literal(lexical, datatype, tag);
+}
+
+std::string Zelph::value_node_refusal() const
+{
+    return _pImpl->value_creation_refusal();
 }
 
 std::optional<Zelph::LiteralParts> Zelph::literal_parts(const Node node) const

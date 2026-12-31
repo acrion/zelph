@@ -27,10 +27,12 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "directory_rewrite.hpp"
 #include "network/reasoning.hpp"
+#include "network/serialization_layout.hpp"
 #include "network/value_store.hpp"
 #include "string/iri.hpp"
 #include "string/node_to_string.hpp"
 #include "test_helpers.hpp"
+#include "wikidata_dump.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -39,7 +41,9 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -61,6 +65,13 @@ using zelph::network::Zelph;
 // class and a sequence number, ensuring that no two literals ever occupy the
 // same node. mkdocs/docs/rdf-spec/literals.md specifies all of this.
 // ---------------------------------------------------------------------------
+
+namespace zelph::test
+{
+    // Binary files from older_networks/*.bin, compiled into this
+    // executable by embed_files.cmake.
+    const std::map<std::string, std::vector<unsigned char>>& older_networks();
+}
 
 namespace
 {
@@ -1267,10 +1278,12 @@ TEST_CASE("value nodes: the view of all nodes holds each value node once, and no
     CHECK(std::count(nodes.begin(), nodes.end(), unheld) == 0);
 }
 
-// The node map receives its entries on four paths, and literal() gives a
-// value node its entry in the array. create_entry, load_left and load_right
-// take the id they are given and refuse the class of value nodes. The fourth
-// path, insert_fact_single_object_trusted, adds the node of the statement it
+// The node map receives its entries on four paths, and none of them adds one
+// for a value node, whose two sides stand in the array: literal() gives a
+// value node its entry there, and load_left and load_right put the side of a
+// value node that a file holds there as well. create_entry takes the id it
+// is given and refuses the class of value nodes. The fourth path,
+// insert_fact_single_object_trusted, adds the node of the statement it
 // writes and no other, and that is a hash. A program that works with a
 // Network directly can hand create() any id, a value node's among them: the
 // map refuses the class, so a lookup that finds a value node in the array
@@ -1817,94 +1830,526 @@ TEST_CASE("value nodes: the drop of a cluster takes the value nodes created in i
 
 // --- saving and loading ----------------------------------------------------------
 
-// A .bin stores the nodes and their statements, but not yet the value
-// store. When written from a network containing value nodes, the file would
-// hold statements about nodes whose texts have disappeared, and nothing
-// would indicate that. Every save therefore refuses such a network, before
-// modifying the target.
-TEST_CASE("value nodes: a network with a value node is refused by every save")
+namespace
 {
-    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_refused.bin";
-    fs::remove(target);
-
-    zelph::io::OutputCollector  collector;
-    zelph::console::Interactive interactive(collector.sink());
-    auto* const                 graph = interactive.graph();
-    interactive.process("a p b");
-    interactive.process(def_literal("v", "v", xsd_string));
-    interactive.process("a q ,v");
-
-    const std::string refusal = "Refused to save to '" + target.string() + "': the network holds 1 value node (literals), and a .bin does not store the lexical forms, datatypes and language tags of value nodes yet.";
-
-    SUBCASE(".save")
+    // A literal that a session creates and a later session, which loads the
+    // file of the first, is asked for.
+    struct Held
     {
-        CHECK_THROWS_WITH(interactive.process(".save " + target.string()), doctest::Contains(refusal.c_str()));
-        CHECK_FALSE(fs::exists(target));
+        Node        node;
+        std::string lexical;
+        std::string datatype;
+        std::string lang;
+    };
+
+    // Whether the graph holds the value node with the content it was created
+    // with. Each part is checked for itself, so a failure names the part.
+    void check_held(const Zelph* const graph, const Held& value)
+    {
+        CAPTURE(value.node);
+        CAPTURE(value.datatype);
+        CHECK(graph->exists(value.node));
+        const Zelph::LiteralParts parts = parts_of(graph, value.node);
+        CHECK(parts.lexical == value.lexical);
+        CHECK(parts.datatype == value.datatype);
+        CHECK(parts.lang == value.lang);
     }
 
-    SUBCASE(".save-predicates, also for a predicate whose statements hold no value node")
+    // A text longer than a block of the store's arena, which thus lies across
+    // the border of two blocks, with bytes that differ along its length.
+    std::string long_text()
     {
-        CHECK_THROWS_WITH(interactive.process(".save-predicates " + target.string() + " p"), doctest::Contains(refusal.c_str()));
-        CHECK_FALSE(fs::exists(target));
+        std::string text;
+        for (int i = 0; text.size() < 70000; ++i)
+            text += std::to_string(i) + ' ';
+        return text;
     }
 
-    SUBCASE("zelph/save")
-    {
-        CHECK_THROWS_WITH(interactive.process("%(zelph/save \"" + target.generic_string() + "\")"), doctest::Contains("the network holds 1 value node (literals)"));
-        CHECK_FALSE(fs::exists(target));
-    }
+    // What refuses the creation of a value node after a load that was
+    // refused once it had discarded the network of the session.
+    const std::string refused_load_refusal =
+        "Refused to create a value node: the last load was refused after it had discarded the network of the session, so the graph holds only what that load had read "
+        "and does not know every literal that has a node in its file, and the new node could be a second node for its literal. Use .new, or a load that goes through, to "
+        "create value nodes.";
 
-    SUBCASE("a file that is there keeps its content, whichever save is refused")
+    // The network that the cases on a saved file start from: value nodes of
+    // three datatypes, one of them the language-tagged strings, held by
+    // statements as an object and as a subject. The store meets xsd:string
+    // first, xsd:integer second and rdf:langString third, which is the order
+    // of the three chunks of the value section.
+    std::vector<Held> build_values(const zelph::console::Interactive& interactive)
     {
-        // The refusal occurs before the target is opened for
-        // writing, an action that would otherwise empty it.
-        for (const std::string& line : {".save " + target.string(), ".save-predicates " + target.string() + " p", "%(zelph/save \"" + target.generic_string() + "\")"})
+        auto* const       graph = interactive.graph();
+        std::vector<Held> held;
+        const auto        make = [&](const std::string& lexical, const std::string& datatype, const std::string& lang = "")
         {
-            CAPTURE(line);
-            std::ofstream(target, std::ios::binary) << "an earlier network";
-            CHECK_THROWS_WITH(interactive.process(line), doctest::Contains("value node"));
-            CHECK(read_file(target) == "an earlier network");
-        }
-        fs::remove(target);
-    }
-
-    SUBCASE("the count names every value node, also one that no statement holds")
-    {
-        graph->literal("second", xsd_integer);
-        CHECK_THROWS_WITH(interactive.process(".save " + target.string()), doctest::Contains("the network holds 2 value nodes (literals)"));
+            held.push_back({graph->literal(lexical, datatype, lang), lexical, datatype, lang});
+            return held.back().node;
+        };
+        const Node plain  = make("plain", xsd_string);
+        const Node number = make("42", xsd_integer);
+        const Node german = make("Tor zur Welt", lang_string, "de");
+        const Node other  = make("other", xsd_string);
+        graph->fact(graph->node("a"), graph->node("p"), {plain});
+        graph->fact(graph->node("a"), graph->node("count"), {number});
+        graph->fact(graph->node("hamburg"), graph->node("motto"), {german});
+        graph->fact(other, graph->node("q"), {graph->node("a")});
+        return held;
     }
 }
 
-// The refusal pertains to the network as it stands at the time of saving, and
-// not to what the session accomplished prior: once the last value node has
-// disappeared, the network holds nothing that a file would lose.
-TEST_CASE("value nodes: a network that holds no value node any more is saved as before")
+// The value section of a .bin: a save writes the value store behind the
+// other sections, and a load reads it back, so that every value node of the
+// file is the node it was, with its id, its literal and its statements. The
+// statements name a value node by its id, in the adjacency sections, where
+// all statements are; a load that gave a literal another id would attach its
+// statements to another literal. The lexical forms cover what a text can
+// be: empty, with U+0000 in it, longer than a block of the store's arena,
+// and the same text under two datatypes and under two tags, each of which is
+// a literal of its own.
+TEST_CASE("value nodes: a saved network gives each value node back with its id, its literal and its statements")
 {
-    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_saved.bin";
-    fs::remove(target);
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_round_trip.bin";
+    fs::remove(file);
+
+    std::vector<Held> held;
+    Node              nodes = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        const auto                  make  = [&](const std::string& lexical, const std::string& datatype, const std::string& lang = "")
+        {
+            held.push_back({graph->literal(lexical, datatype, lang), lexical, datatype, lang});
+            return held.back().node;
+        };
+        const Node plain = make("plain", xsd_string);
+        const Node zero  = make(std::string("a\0b", 3), xsd_string);
+        make("", xsd_string);
+        make("42", xsd_integer);
+        make("42", xsd_string);
+        const Node german = make("Tor zur Welt", lang_string, "de");
+        make("Tor zur Welt", lang_string, "en");
+        make("x", "http://example.org/datatype");
+        make(long_text(), xsd_string);
+        // No statement holds this one: the file keeps a value node that the
+        // session holds, whether or not a fact does.
+        make("unheld", xsd_string);
+
+        graph->fact(graph->node("a"), graph->node("p"), {plain});
+        graph->fact(graph->node("hamburg"), graph->node("motto"), {german});
+        // A value node is the subject of a statement as well.
+        graph->fact(zero, graph->node("q"), {graph->node("a")});
+        nodes = graph->count();
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+    REQUIRE(fs::exists(file));
 
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
-    interactive.process("a p b");
+    interactive.process(".load \"" + file.string() + "\"");
 
-    // A cluster records what is created during its active phase, and its
-    // drop takes the value node and the statement that holds it away
-    // again.
-    interactive.process(".cluster trial");
-    interactive.process(def_literal("v", "v", xsd_string));
-    interactive.process("a q ,v");
-    CHECK_THROWS_WITH(interactive.process(".save " + target.string()), doctest::Contains("Refused to save"));
-    CHECK_FALSE(fs::exists(target));
+    CHECK(graph->count() == nodes);
+    CHECK(graph->literal_count() == held.size());
+    for (const Held& value : held)
+        check_held(graph, value);
 
-    interactive.process(".cluster-drop trial");
-    REQUIRE(graph->literal_count() == 0);
-    CHECK_NOTHROW(interactive.process(".save " + target.string()));
-    REQUIRE(fs::exists(target));
+    SUBCASE("a lexical form keeps its zero byte through the file")
+    {
+        // The text of a chunk is bytes with the end of each lexical form
+        // beside it. Written as a text that a zero byte ends, the form
+        // would come back as "a".
+        const Zelph::LiteralParts parts = parts_of(graph, held[1].node);
+        CHECK(parts.lexical.size() == 3);
+        CHECK(parts.lexical == std::string("a\0b", 3));
+        CHECK(graph->format(held[1].node) == "\"a\\u0000b\"^^xsd:string");
+    }
 
-    interactive.process(".load " + target.string());
+    SUBCASE("the statements over the value nodes answer as before the save")
+    {
+        CHECK(answer_of(collector, interactive, "a p X") == "a p \"plain\"^^xsd:string");
+        CHECK(answer_of(collector, interactive, "hamburg motto X") == "hamburg motto \"Tor zur Welt\"@de");
+        CHECK(answer_of(collector, interactive, "X q a") == "\"a\\u0000b\"^^xsd:string q a");
+    }
+
+    SUBCASE("the content index finds each literal again, as the node it was")
+    {
+        // The index is not in the file: the load builds it from the values
+        // it reads. Without it, a literal that the file holds would be
+        // found by no lookup, and literal() would make a second node for
+        // it.
+        for (const Held& value : held)
+        {
+            CAPTURE(value.node);
+            CHECK(graph->find_literal(value.lexical, value.datatype, value.lang) == value.node);
+            CHECK(graph->literal(value.lexical, value.datatype, value.lang) == value.node);
+        }
+        CHECK(graph->literal_count() == held.size());
+        CHECK(graph->count() == nodes);
+
+        // A tag is looked up in lowercase, as before the save.
+        CHECK(graph->find_literal("Tor zur Welt", lang_string, "DE") == held[5].node);
+        // A content that the file does not hold is still no node.
+        CHECK(graph->find_literal("plain", xsd_integer) == 0);
+    }
+
+    SUBCASE("the loaded network numbers its value nodes on from the literal counter")
+    {
+        const Node next = graph->literal("new", xsd_string);
+        CHECK(next == (value_class | held.size()));
+        CHECK(parts_of(graph, next).lexical == "new");
+        CHECK(graph->literal_count() == held.size() + 1);
+    }
+
+    SUBCASE("a second save of the loaded network holds the same value nodes")
+    {
+        // What the load put into the store is what the next save writes:
+        // its tables, its records, and the counter. The session loads its
+        // own second file, which replaces its graph.
+        const fs::path second = fs::temp_directory_path() / "zelph_value_nodes_round_trip_second.bin";
+        fs::remove(second);
+        interactive.process(".save \"" + second.string() + "\"");
+        fs::remove(file);
+        interactive.process(".load \"" + second.string() + "\"");
+        fs::remove(second);
+
+        CHECK(graph->count() == nodes);
+        CHECK(graph->literal_count() == held.size());
+        for (const Held& value : held)
+            check_held(graph, value);
+        CHECK(graph->literal("new", xsd_string) == (value_class | held.size()));
+    }
+
+    SUBCASE("zelph/save writes the same file as .save")
+    {
+        const fs::path by_janet = fs::temp_directory_path() / "zelph_value_nodes_round_trip_janet.bin";
+        fs::remove(by_janet);
+        interactive.process("%(zelph/save \"" + by_janet.generic_string() + "\")");
+        REQUIRE(fs::exists(by_janet));
+        CHECK(read_file(by_janet) == read_file(file));
+        fs::remove(by_janet);
+    }
+    fs::remove(file);
+}
+
+// The fields of a chunk of the value section, as rdf-spec/storage.md names
+// them, read from a saved file through the schema: the chunks in the order
+// in which the network met the datatypes, each with its index, the IRI of
+// its datatype, the ids of its nodes in ascending order, the end of each
+// lexical form within the text of the chunk, and, for the language-tagged
+// strings alone, the tags of the chunk and the place of each node's tag
+// among them. No byte ends a lexical form: a zero byte is one of its bytes.
+TEST_CASE("value nodes: a chunk of the value section holds the fields of the specification")
+{
+    const fs::path file    = fs::temp_directory_path() / "zelph_value_nodes_fields.bin";
+    const fs::path scratch = fs::temp_directory_path() / "zelph_value_nodes_fields_copy.bin";
+    fs::remove(file);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        graph->literal("eins", lang_string, "de");          // 0
+        graph->literal("7", xsd_integer);                   // 1
+        graph->literal("one", lang_string, "en");           // 2
+        graph->literal(std::string("a\0b", 3), xsd_string); // 3
+        graph->literal("zwei", lang_string, "de");          // 4
+        graph->literal("", xsd_string);                     // 5
+        graph->literal("42", xsd_integer);                  // 6
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    struct Read
+    {
+        std::uint32_t              index;
+        std::string                datatype;
+        std::vector<std::string>   tags;
+        std::vector<Node>          nodes;
+        std::vector<std::uint32_t> tag_index;
+        std::vector<std::uint32_t> ends;
+        std::string                text;
+    };
+    std::vector<Read> chunks;
+    rewrite_values(file, scratch, [&](zelph::network::ValueChunk::Builder chunk)
+                   {
+        Read read;
+        read.index    = chunk.getChunkIndex();
+        read.datatype = chunk.getDatatype().cStr();
+        for (const auto tag : chunk.getTags())
+            read.tags.emplace_back(tag.cStr());
+        for (const Node node : chunk.getNodes())
+            read.nodes.push_back(node);
+        for (const std::uint32_t at : chunk.getTagIndex())
+            read.tag_index.push_back(at);
+        for (const std::uint32_t end : chunk.getEnds())
+            read.ends.push_back(end);
+        read.text.assign(reinterpret_cast<const char*>(chunk.getText().begin()), chunk.getText().size());
+        chunks.push_back(std::move(read)); });
+    fs::remove(file);
+    fs::remove(scratch);
+
+    using Nodes   = std::vector<Node>;
+    using Numbers = std::vector<std::uint32_t>;
+    REQUIRE(chunks.size() == 3);
+
+    CHECK(chunks[0].index == 0);
+    CHECK(chunks[0].datatype == lang_string);
+    CHECK(chunks[0].tags == std::vector<std::string>{"de", "en"});
+    CHECK(chunks[0].nodes == Nodes{value_class, value_class | 2, value_class | 4});
+    CHECK(chunks[0].tag_index == Numbers{0, 1, 0});
+    CHECK(chunks[0].ends == Numbers{4, 7, 11});
+    CHECK(chunks[0].text == "einsonezwei");
+
+    CHECK(chunks[1].index == 1);
+    CHECK(chunks[1].datatype == xsd_integer);
+    CHECK(chunks[1].tags.empty());
+    CHECK(chunks[1].nodes == Nodes{value_class | 1, value_class | 6});
+    CHECK(chunks[1].tag_index.empty());
+    CHECK(chunks[1].ends == Numbers{1, 3});
+    CHECK(chunks[1].text == "742");
+
+    CHECK(chunks[2].index == 2);
+    CHECK(chunks[2].datatype == xsd_string);
+    CHECK(chunks[2].tags.empty());
+    CHECK(chunks[2].nodes == Nodes{value_class | 3, value_class | 5});
+    CHECK(chunks[2].tag_index.empty());
+    // The empty lexical form ends where it begins.
+    CHECK(chunks[2].ends == Numbers{3, 3});
+    CHECK(chunks[2].text == std::string("a\0b", 3));
+}
+
+// The value nodes stand last in both adjacency sections, behind the nodes of
+// the node map, in the order of their sequence numbers. A load relies on the
+// place: it takes as many entries as the value section holds values from the
+// end of each section out of what it reserves the node map for
+// (node_map_sizing::without_value_nodes), and a file with the value nodes
+// ahead of the others would make it reserve for the wrong chunks. The
+// statements here are written so that the node map holds nodes that were
+// created after the value nodes, too.
+TEST_CASE("value nodes: the value nodes stand last in both adjacency sections, in the order of their sequence numbers")
+{
+    const fs::path file    = fs::temp_directory_path() / "zelph_value_nodes_adjacency_order.bin";
+    const fs::path scratch = fs::temp_directory_path() / "zelph_value_nodes_adjacency_order_flat.bin";
+    fs::remove(file);
+    fs::remove(scratch);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        for (int i = 0; i < 5; ++i)
+            graph->fact(graph->node("a" + std::to_string(i)), graph->node("p"), {graph->literal(std::to_string(i), xsd_integer)});
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    // The node of each entry of the two sections, chunk by chunk, read from
+    // the file without its directory through the schema.
+    std::vector<std::vector<Node>> sides;
+    {
+        write_without_directory(file, scratch);
+        std::ifstream         in(scratch, std::ios::binary);
+        std::vector<kj::byte> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        kj::ArrayInputStream  input(kj::arrayPtr(bytes.data(), bytes.size()));
+        std::uint32_t         chunks = 0;
+        {
+            ::capnp::PackedMessageReader read(input);
+            const auto                   impl = read.getRoot<zelph::network::ZelphImpl>();
+            chunks                            = impl.getLeftChunkCount() + impl.getRightChunkCount();
+        }
+        for (std::uint32_t i = 0; i < chunks; ++i)
+        {
+            ::capnp::PackedMessageReader read(input);
+            sides.emplace_back();
+            for (const auto pair : read.getRoot<zelph::network::AdjChunk>().getPairs())
+                sides.back().push_back(pair.getNode());
+        }
+    }
+    fs::remove(file);
+    fs::remove(scratch);
+
+    REQUIRE(sides.size() == 2);
+    for (const auto& side : sides)
+    {
+        REQUIRE(side.size() > 5);
+        CHECK(std::vector<Node>(side.end() - 5, side.end()) == std::vector<Node>{value_class, value_class | 1, value_class | 2, value_class | 3, value_class | 4});
+        CHECK(std::none_of(side.begin(), side.end() - 5, [](const Node n)
+                           { return Zelph::is_literal(n); }));
+    }
+}
+
+// The tags of a chunk are those that its own values name, in the order in
+// which they first name them, and not the table of tags of the store: the
+// store keeps the tag of a value node that is gone, and a save of selected
+// predicates leaves value nodes behind. A chunk with the whole table would
+// name tags that no value of it carries, and each load of such a file would
+// enter them into its own table for good.
+TEST_CASE("value nodes: a chunk of the value section names the tags of its own values and no other")
+{
+    const fs::path file    = fs::temp_directory_path() / "zelph_value_nodes_chunk_tags.bin";
+    const fs::path scratch = fs::temp_directory_path() / "zelph_value_nodes_chunk_tags_flat.bin";
+    fs::remove(file);
+    fs::remove(scratch);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        // The store meets the tags in the order fr, en, de.
+        const Node french = graph->literal("un", lang_string, "fr");
+        graph->fact(graph->node("a"), graph->node("p"), {graph->literal("one", lang_string, "en")});
+        graph->fact(graph->node("a"), graph->node("p"), {graph->literal("eins", lang_string, "de")});
+
+        SUBCASE("after a value node is gone")
+        {
+            // No statement holds the French one, and .cleanup removes it.
+            interactive.process(".cleanup");
+            REQUIRE_FALSE(graph->exists(french));
+            interactive.process(".save \"" + file.string() + "\"");
+        }
+        SUBCASE("in a save of selected predicates that leaves a value node behind")
+        {
+            graph->fact(graph->node("a"), graph->node("q"), {french});
+            interactive.process(".save-predicates \"" + file.string() + "\" p");
+        }
+    }
+
+    std::vector<std::string>   tags;
+    std::vector<std::uint32_t> tag_index;
+    rewrite_values(file, scratch, [&](zelph::network::ValueChunk::Builder chunk)
+                   {
+        for (const auto tag : chunk.getTags())
+            tags.emplace_back(tag.cStr());
+        for (const std::uint32_t index : chunk.getTagIndex())
+            tag_index.push_back(index); });
+    fs::remove(file);
+    fs::remove(scratch);
+    CHECK(tags == std::vector<std::string>{"en", "de"});
+    CHECK(tag_index == std::vector<std::uint32_t>{0, 1});
+}
+
+// The text of a chunk holds at most 256 MiB, and a lexical form is not
+// divided between chunks, so the value store takes no lexical form above
+// that bound: the node of a longer one could be written by no save, and the
+// refusal comes where the node would be created, which is where an import
+// meets the literal, and not at the save behind the import. The graph stays
+// as it was, and a save of it writes.
+TEST_CASE("value nodes: a lexical form above the text of a chunk is refused where its node would be created" * doctest::test_suite("slow"))
+{
+    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_too_long.bin";
     fs::remove(target);
-    CHECK(answer_of(collector, interactive, "a p X") == "a p b");
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph  = interactive.graph();
+    const Node                  short_ = graph->literal("short", xsd_string);
+    const std::uint64_t         bytes  = zelph::network::serialization::value_chunk_text_bytes + 1;
+    CHECK(ValueStore::Limits().lexical_bytes == zelph::network::serialization::value_chunk_text_bytes);
+
+    const std::string too_long(static_cast<std::size_t>(bytes), 'x');
+    CHECK_THROWS_WITH_AS(graph->literal(too_long, xsd_string),
+                         ("a lexical form of " + std::to_string(bytes) + " bytes is longer than the 268435456 bytes that the value store holds for one literal").c_str(),
+                         std::length_error);
+    CHECK(graph->find_literal(too_long, xsd_string) == 0);
+    CHECK(graph->literal_count() == 1);
+
+    // The refusal took no sequence number, and the network is saved.
+    CHECK(graph->literal("next", xsd_string) == short_ + 1);
+    graph->fact(graph->node("a"), graph->node("q"), {short_});
+    CHECK_NOTHROW(interactive.process(".save \"" + target.string() + "\""));
+    fs::remove(target);
+}
+
+// A value node that is removed leaves its sequence number behind: the
+// statements of a network may still name it, a statement that held the node
+// among them, and a later literal under the same id would stand in them.
+// The header of a file therefore records the literal counter, and not the
+// number of values the file holds, and the loaded network numbers on from
+// it.
+TEST_CASE("value nodes: a sequence number that a removed value node had is not given out after a load")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_counter.bin";
+    fs::remove(file);
+
+    Node first = 0, middle = 0, last = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        first                             = graph->literal("first", xsd_string);
+        middle                            = graph->literal("middle", xsd_string);
+        last                              = graph->literal("last", xsd_integer);
+        graph->fact(graph->node("a"), graph->node("p"), {first});
+
+        // .cleanup removes the two that no statement holds, the one with the
+        // highest sequence number among them.
+        interactive.process(".cleanup");
+        REQUIRE(graph->literal_count() == 1);
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load \"" + file.string() + "\"");
+    fs::remove(file);
+
+    CHECK(graph->literal_count() == 1);
+    CHECK(parts_of(graph, first).lexical == "first");
+    CHECK_FALSE(graph->exists(middle));
+    CHECK_FALSE(graph->exists(last));
+    CHECK_FALSE(graph->literal_parts(middle).has_value());
+    CHECK(graph->find_literal("last", xsd_integer) == 0);
+
+    // The next value node takes the number behind the three that were given
+    // out, whatever its content, the content of a removed one included.
+    CHECK(graph->literal("last", xsd_integer) == (value_class | 3));
+    CHECK(graph->literal("fresh", xsd_string) == (value_class | 4));
+    CHECK_FALSE(graph->exists(middle));
+    CHECK_FALSE(graph->exists(last));
+}
+
+// A network whose value nodes are all gone writes a header with its literal
+// counter and no chunk of the value section. Such a file has no text that a
+// load could leave out, so the loaded network creates value nodes, and it
+// numbers them on from the counter: a load that took a file without a chunk
+// for one without a counter would give the first new value node the number
+// of one that is gone, and a load that took a counter for a sign of missing
+// texts would create none.
+TEST_CASE("value nodes: a file with a literal counter and no value chunk loads as a network that numbers on from the counter")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_all_gone.bin";
+    fs::remove(file);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        graph->literal("one", xsd_string);
+        graph->literal("two", xsd_string);
+        interactive.process("a p b");
+        // No statement holds either of the two.
+        interactive.process(".cleanup");
+        REQUIRE(graph->literal_count() == 0);
+        interactive.process(".save \"" + file.string() + "\"");
+        collector.clear();
+        interactive.process(".stat-file \"" + file.string() + "\"");
+        CHECK_FALSE(any_output_contains(collector, "Value Chunks"));
+    }
+
+    std::string load;
+    SUBCASE("a whole load")
+    {
+        load = ".load";
+    }
+    SUBCASE("a partial load")
+    {
+        load = ".load-partial";
+    }
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(load + " \"" + file.string() + "\"");
+    fs::remove(file);
+    CHECK(interactive.graph()->literal_count() == 0);
+    CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+    CHECK(interactive.graph()->literal("three", xsd_string) == (value_class | 2));
+    CHECK(interactive.graph()->literal("four", xsd_string) == (value_class | 3));
 }
 
 // A load replaces the graph. The value nodes of the session are not included
@@ -1920,7 +2365,7 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
     interactive.process("a p b");
-    interactive.process(".save " + file.string());
+    interactive.process(".save \"" + file.string() + "\"");
     const Node nodes = graph->count();
 
     // The store learns rdf:langString as its first datatype, and
@@ -1931,7 +2376,7 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
     graph->fact(graph->node("a"), graph->node("q"), {first});
     CHECK(graph->literal_count() == 3);
 
-    interactive.process(".load " + file.string());
+    interactive.process(".load \"" + file.string() + "\"");
     fs::remove(file);
 
     CHECK(graph->literal_count() == 0);
@@ -1983,61 +2428,1355 @@ TEST_CASE("value nodes: a load forgets the value nodes of the session")
     }
 }
 
-// No file of this engine holds a value node: every save refuses a network
-// that holds one. A file whose adjacency holds an id of that class comes
-// from another writer, such as an engine that stores the value section,
-// whose statements over value nodes stand in the adjacency sections as all
-// statements do (rdf-spec/storage.md). The node map takes no value node
-// from such a file: the load is refused at the first entry of one. The test
-// writes the file from a saved network, with the id of a named node replaced
-// by one of the class. Such a node has an entry on both sides, and each side
-// refuses it by itself: a complete load meets it on the left side, which it
-// reads first, and only a load that leaves this side out meets it on the
-// right.
-TEST_CASE("value nodes: a load refuses a file whose adjacency holds a value node")
+// A file written before the value section holds none, and its header
+// records no literal counter. It loads as it always did, as a network
+// without literals that numbers its value nodes from the start. The file is
+// one that an engine before the value nodes saved, compiled into the test
+// program.
+TEST_CASE("value nodes: a file from an engine without value nodes loads as a network without literals")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_older_file.bin";
+    {
+        const std::vector<unsigned char>& bytes = zelph::test::older_networks().at("data_collections");
+        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    // The session's own value node goes with its graph.
+    graph->literal("of the session", xsd_string);
+    interactive.process(".load \"" + file.string() + "\"");
+    fs::remove(file);
+
+    CHECK(graph->literal_count() == 0);
+    CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+    CHECK_FALSE(any_event_contains(collector, "value chunks="));
+    CHECK(graph->literal("first", xsd_string) == value_class);
+    CHECK(graph->literal_count() == 1);
+}
+
+// --- partial views -----------------------------------------------------------------
+
+// A partial load may leave out the value section, or a part of it. The
+// statements of the view still name its value nodes, whose adjacency the
+// load read into the array of value nodes, but the view does not hold their
+// texts: such a node prints as a form that reads back as nothing, the load
+// says how many there are, and the store answers nothing for it.
+//
+// No value node is created in such a view. The content index knows only the
+// literals whose chunks were read, so a literal of a chunk that was left out
+// would be given a second node, and the same value would stand in the graph
+// twice.
+TEST_CASE("value nodes: a partial view without the value section holds the value nodes without their texts")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_partial.bin";
+    fs::remove(file);
+
+    std::vector<Held> held;
+    Node              nodes = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        held  = build_values(interactive);
+        nodes = interactive.graph()->count();
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+    const Held& plain  = held[0];
+    const Held& number = held[1];
+    const Held& german = held[2];
+    const Held& other  = held[3];
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+
+    const std::string refusal_start = "Refused to create a value node: the network was loaded with ";
+    const std::string refusal_end   = " of the value section of its file, so the graph does not know every literal that has a node in that file, and the new node could be a "
+                                      "second node for its literal. Load the file with every chunk of its value section to create value nodes.";
+
+    SUBCASE("without any chunk of the section")
+    {
+        interactive.process(".load-partial \"" + file.string() + "\" values=none");
+
+        // The nodes are there, with their statements.
+        CHECK(graph->count() == nodes);
+        for (const Held& value : held)
+        {
+            CAPTURE(value.lexical);
+            CHECK(graph->exists(value.node));
+            CHECK_FALSE(graph->literal_parts(value.node).has_value());
+            CHECK(graph->format(value.node) == "\"??\"^^??");
+            CHECK(graph->find_literal(value.lexical, value.datatype, value.lang) == 0);
+        }
+        CHECK(graph->literal_count() == 0);
+
+        // The load counts them, beside the chunks it read.
+        CHECK(any_event_contains(collector, "Partial loading: left chunks=1/1, right chunks=1/1, nameOfNode chunks=1/1, nodeOfName chunks=1/1, value chunks=0/3, skip_payload=false"));
+        CHECK(any_event_contains(collector, "Value nodes without their texts: 4 (the load read 0 of the 3 chunks of the value section)"));
+
+        // A statement prints its value node as the form that reads back as
+        // nothing, on either side.
+        CHECK(answer_of(collector, interactive, "a p X") == "a p \"??\"^^??");
+        CHECK(answer_of(collector, interactive, "hamburg motto X") == "hamburg motto \"??\"^^??");
+        CHECK(answer_of(collector, interactive, "X q a") == "\"??\"^^?? q a");
+        CHECK_FALSE(zelph::string::read_literal_reference("\"??\"^^??", 0).has_value());
+
+        // Not even a literal that the file holds is found, so none is
+        // created. The first of the two would be a second node for its
+        // literal; the second is held by no chunk of the file, and the view
+        // cannot tell it from one that is.
+        CHECK_THROWS_WITH_AS(graph->literal(plain.lexical, plain.datatype), (refusal_start + "0 of the 3 chunks" + refusal_end).c_str(), std::runtime_error);
+        CHECK_THROWS_WITH_AS(graph->literal("new", xsd_string), (refusal_start + "0 of the 3 chunks" + refusal_end).c_str(), std::runtime_error);
+        CHECK_THROWS_WITH(interactive.process(def_literal("v", "new", xsd_string)), doctest::Contains(refusal_start + "0 of the 3 chunks"));
+        CHECK(graph->literal_count() == 0);
+        CHECK(graph->count() == nodes);
+    }
+
+    SUBCASE("with one chunk of the section")
+    {
+        // The second chunk holds the values of xsd:integer.
+        interactive.process(".load-partial \"" + file.string() + "\" values=1");
+
+        CHECK(graph->count() == nodes);
+        CHECK(graph->literal_count() == 1);
+        check_held(graph, number);
+        CHECK(graph->find_literal("42", xsd_integer) == number.node);
+        for (const Held* const value : {&plain, &german, &other})
+        {
+            CAPTURE(value->lexical);
+            CHECK(graph->exists(value->node));
+            CHECK_FALSE(graph->literal_parts(value->node).has_value());
+            CHECK(graph->format(value->node) == "\"??\"^^??");
+        }
+        CHECK(any_event_contains(collector, "value chunks=1/3, skip_payload=false"));
+        CHECK(any_event_contains(collector, "Value nodes without their texts: 3 (the load read 1 of the 3 chunks of the value section)"));
+        CHECK(answer_of(collector, interactive, "a count X") == "a count \"42\"^^xsd:integer");
+        CHECK(answer_of(collector, interactive, "a p X") == "a p \"??\"^^??");
+
+        // A literal whose chunk is loaded is found, by the library and by
+        // zelph/literal. Any other is refused: a text among the two chunks
+        // that are missing might be it.
+        CHECK(graph->literal("42", xsd_integer) == number.node);
+        CHECK_NOTHROW(interactive.process(def_literal("found", "42", xsd_integer)));
+        CHECK_THROWS_WITH_AS(graph->literal("43", xsd_integer), (refusal_start + "1 of the 3 chunks" + refusal_end).c_str(), std::runtime_error);
+        CHECK_THROWS_WITH_AS(graph->literal(plain.lexical, plain.datatype), (refusal_start + "1 of the 3 chunks" + refusal_end).c_str(), std::runtime_error);
+        CHECK(graph->literal_count() == 1);
+    }
+
+    SUBCASE("with every chunk of the section a value node is created")
+    {
+        // A partial load that names no chunk of the section reads all of it,
+        // as it does for every section, and the view knows each literal of
+        // the file.
+        interactive.process(".load-partial \"" + file.string() + "\"");
+
+        CHECK(any_event_contains(collector, "value chunks=3/3, skip_payload=false"));
+        CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+        CHECK(graph->literal_count() == held.size());
+        for (const Held& value : held)
+            check_held(graph, value);
+        CHECK(graph->literal("new", xsd_string) == (value_class | held.size()));
+        CHECK(graph->literal_count() == held.size() + 1);
+    }
+
+    SUBCASE("naming every chunk of the section reads all of it as well")
+    {
+        interactive.process(".load-partial \"" + file.string() + "\" values=0,1,2");
+        CHECK(graph->literal_count() == held.size());
+        CHECK(graph->literal("new", xsd_string) == (value_class | held.size()));
+    }
+
+    SUBCASE("a load of the header alone reads no chunk of the section")
+    {
+        // The line of the load names, for every section, the chunks that are
+        // selected beside those of the file, and says that the payload is
+        // left out: the value section reads like the four others there, and
+        // not as the one section that counts what was read. The refusal
+        // says what the load read.
+        interactive.process(".load-partial \"" + file.string() + "\" meta-only");
+        CHECK(any_event_contains(collector, "Partial loading: left chunks=1/1, right chunks=1/1, nameOfNode chunks=1/1, nodeOfName chunks=1/1, value chunks=3/3, skip_payload=true"));
+        CHECK_THROWS_WITH_AS(graph->literal("new", xsd_string), (refusal_start + "0 of the 3 chunks" + refusal_end).c_str(), std::runtime_error);
+    }
+
+    SUBCASE("the texts without the adjacency are found, and the nodes are not there")
+    {
+        // The reverse view: the section in full and neither side of the
+        // adjacency. A literal is found by its content, as a name is found
+        // in a view that holds the names alone, and the node it names is
+        // not in the view.
+        interactive.process(".load-partial \"" + file.string() + "\" left=none right=none");
+        CHECK(graph->literal_count() == held.size());
+        CHECK(graph->find_literal("plain", xsd_string) == plain.node);
+        CHECK(parts_of(graph, plain.node).lexical == "plain");
+        CHECK_FALSE(graph->exists(plain.node));
+        CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+    }
+
+    SUBCASE("a side that the load leaves out is absent for a value node as for any other")
+    {
+        // A node exists by its left side. A view of the right sides alone
+        // holds no node, the value nodes included, and one of the left
+        // sides alone holds each.
+        SUBCASE("the left side")
+        {
+            interactive.process(".load-partial \"" + file.string() + "\" left=none");
+            CHECK(graph->count() == 0);
+            for (const Held& value : held)
+                CHECK_FALSE(graph->exists(value.node));
+            // The view holds the right side of each value node and its
+            // text, so none of them is without its text.
+            CHECK(graph->literal_count() == held.size());
+            CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+        }
+        SUBCASE("the right side")
+        {
+            interactive.process(".load-partial \"" + file.string() + "\" right=none");
+            CHECK(graph->count() == nodes);
+            for (const Held& value : held)
+                CHECK(graph->exists(value.node));
+            CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+        }
+        SUBCASE("the right side alone, without the section")
+        {
+            // The load counts a value node of which it read one side.
+            interactive.process(".load-partial \"" + file.string() + "\" left=none values=none");
+            CHECK(graph->count() == 0);
+            CHECK(any_event_contains(collector, "Value nodes without their texts: 4 (the load read 0 of the 3 chunks of the value section)"));
+        }
+    }
+
+    SUBCASE("a chunk that the file does not have is refused before the session's network is discarded")
+    {
+        interactive.process("c d e");
+        CHECK_THROWS_WITH(interactive.process(".load-partial \"" + file.string() + "\" values=3"), doctest::Contains("Requested values chunk 3 but the file only has 3 chunks"));
+        CHECK(graph->get_node("c") != 0);
+    }
+    fs::remove(file);
+}
+
+// The value section stands behind the annotations, which a partial load
+// leaves out, and a .bin is read from its start: a partial load that wants
+// the value section reads past the annotation chunks to reach it. Left
+// standing in the stream, they would be read as the chunks of the value
+// section.
+TEST_CASE("value nodes: a partial load reads the value section behind the annotations it leaves out")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_annotated.bin";
+    fs::remove(file);
+
+    std::vector<Held> held;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        held = build_values(interactive);
+        interactive.process("%(zelph/annotate (zelph/fact \"a\" \"p\" \"b\") \"source\" \"a sentence\")");
+        interactive.process(".save \"" + file.string() + "\"");
+        collector.clear();
+        interactive.process(".stat-file \"" + file.string() + "\"");
+        REQUIRE(any_output_contains(collector, "Annotation Chunks: 1"));
+        REQUIRE(any_output_contains(collector, "Value Chunks: 3"));
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(".load-partial \"" + file.string() + "\"");
+    fs::remove(file);
+
+    CHECK(interactive.graph()->literal_count() == held.size());
+    for (const Held& value : held)
+        check_held(interactive.graph(), value);
+}
+
+// The names stand between the adjacency and the value section, and a .bin
+// is read from its start: a partial load that leaves the names out and wants
+// the value section reads past their chunks, as it reads past the adjacency
+// where that is left out as well. A section that was left standing in the
+// stream would be read as the next one, so each of the three selections here
+// would end in a refusal, or without the values.
+TEST_CASE("value nodes: a partial load that leaves the names out reads the value section behind them")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_without_names.bin";
+    fs::remove(file);
+
+    std::vector<Held> held;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        held = build_values(interactive);
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    std::string selectors;
+    bool        adjacency = true;
+    SUBCASE("without the names by which a node is found")
+    {
+        selectors = " nodeOfName=none";
+    }
+    SUBCASE("without the names in either direction")
+    {
+        selectors = " nameOfNode=none nodeOfName=none";
+    }
+    SUBCASE("the value section alone")
+    {
+        selectors = " left=none right=none nameOfNode=none nodeOfName=none";
+        adjacency = false;
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    CHECK_NOTHROW(interactive.process(".load-partial \"" + file.string() + "\"" + selectors));
+    fs::remove(file);
+
+    CHECK(graph->literal_count() == held.size());
+    for (const Held& value : held)
+    {
+        CAPTURE(value.lexical);
+        CHECK(graph->find_literal(value.lexical, value.datatype, value.lang) == value.node);
+        CHECK(parts_of(graph, value.node).lexical == value.lexical);
+        CHECK(graph->exists(value.node) == adjacency);
+    }
+    CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+}
+
+// A whole-file load that reads every chunk is no view: the next load of a
+// file without value nodes leaves a network in which value nodes are created
+// again, and so does `.new`. The state that refuses the creation belongs to
+// the graph that a load left, and goes with it.
+TEST_CASE("value nodes: the refusal to create one ends with the view")
+{
+    const fs::path with_values = fs::temp_directory_path() / "zelph_value_nodes_view_with.bin";
+    const fs::path without     = fs::temp_directory_path() / "zelph_value_nodes_view_without.bin";
+    fs::remove(with_values);
+    fs::remove(without);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process("a p b");
+        interactive.process(".save \"" + without.string() + "\"");
+        build_values(interactive);
+        interactive.process(".save \"" + with_values.string() + "\"");
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(".load-partial \"" + with_values.string() + "\" values=none");
+    REQUIRE_THROWS(interactive.graph()->literal("new", xsd_string));
+
+    SUBCASE("a load of the whole file")
+    {
+        interactive.process(".load \"" + with_values.string() + "\"");
+        CHECK(interactive.graph()->literal("new", xsd_string) == (value_class | 4));
+    }
+    SUBCASE("a load of a file without value nodes")
+    {
+        interactive.process(".load \"" + without.string() + "\"");
+        CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+    }
+    SUBCASE("a partial load of a file without value nodes")
+    {
+        interactive.process(".load-partial \"" + without.string() + "\"");
+        CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+    }
+    SUBCASE(".new")
+    {
+        interactive.process(".new");
+        CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+    }
+    fs::remove(with_values);
+    fs::remove(without);
+}
+
+// A load that is refused after it has discarded the network of the session
+// leaves what it had read by then, which is a part of its file. The graph
+// does not know which literals have a node in that file, whether or not the
+// header declares a chunk of the value section, so no value node is created
+// in it until `.new` or a load that goes through. The file here is what an
+// engine without value nodes saves from a network with value nodes: ids of
+// the class, no counter and no chunk. A value node created after its refusal
+// took the sequence number 0, which a node of that file may have.
+TEST_CASE("value nodes: no value node is created after a refused load, until .new or a load that goes through")
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_refused_saved.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_refused.bin";
+    fs::remove(saved);
+    fs::remove(written);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process("a p b");
+        interactive.process(".save \"" + saved.string() + "\"");
+        const Node b = interactive.graph()->get_node("b");
+        REQUIRE(b != 0);
+        rewrite_adjacency(saved, written, [&](const Node id)
+                          { return id == b ? (value_class | 5) : id; });
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process("c q d");
+    CHECK(interactive.graph()->literal("before", xsd_string) == value_class);
+
+    SUBCASE("a load that is refused before it discards the network leaves it a network that creates value nodes")
+    {
+        // The selector names a chunk that the file does not have, which the
+        // load finds before it touches the graph.
+        CHECK_THROWS_WITH(interactive.process(".load-partial \"" + saved.string() + "\" left=7"), doctest::Contains("Requested left chunk 7 but the file only has 1 chunks"));
+        CHECK(interactive.graph()->get_node("c") != 0);
+        CHECK(interactive.graph()->literal("after", xsd_string) == (value_class | 1));
+    }
+    SUBCASE("a load that is refused after it has discarded the network")
+    {
+        CHECK_THROWS_WITH(interactive.process(".load \"" + written.string() + "\""), doctest::Contains("The previous network was already discarded -- use .new to start over"));
+        CHECK(interactive.graph()->get_node("c") == 0);
+        CHECK_THROWS_WITH_AS(interactive.graph()->literal("new", xsd_string), refused_load_refusal.c_str(), std::runtime_error);
+        CHECK_THROWS_WITH(interactive.process(def_literal("v", "new", xsd_string)), doctest::Contains(refused_load_refusal));
+        CHECK(interactive.graph()->literal_count() == 0);
+
+        SUBCASE(".new starts a network that creates value nodes")
+        {
+            interactive.process(".new");
+            CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+        }
+        SUBCASE("so does a load that goes through")
+        {
+            interactive.process(".load \"" + saved.string() + "\"");
+            CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+        }
+        SUBCASE("and a partial load that goes through")
+        {
+            interactive.process(".load-partial \"" + saved.string() + "\"");
+            CHECK(interactive.graph()->literal("new", xsd_string) == value_class);
+        }
+        SUBCASE("a second refused load leaves none either")
+        {
+            CHECK_THROWS(interactive.process(".load-partial \"" + written.string() + "\""));
+            CHECK_THROWS_WITH_AS(interactive.graph()->literal("new", xsd_string), refused_load_refusal.c_str(), std::runtime_error);
+        }
+    }
+    fs::remove(saved);
+    fs::remove(written);
+}
+
+// A file may hold a value node in its adjacency and no value for it in its
+// value section: a writer other than the engine left the value out, as the
+// test does, which takes one value out of a chunk of a saved file. A whole
+// load reads such a file as a whole network, which is no view, and says how
+// many value nodes it left without their text and that the file holds no
+// value for them. No value node is created while the network holds such a
+// node, since the literal asked for may be the one whose text is missing,
+// and no save writes the node: its file would say as little as this one.
+TEST_CASE("value nodes: a whole load of a file that lacks the value of a value node says so, and the network creates and saves none")
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_textless_saved.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_textless.bin";
+    const fs::path target  = fs::temp_directory_path() / "zelph_value_nodes_textless_target.bin";
+    fs::remove(saved);
+    fs::remove(written);
+
+    std::vector<Held> held;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        held = build_values(interactive);
+        interactive.process(".save \"" + saved.string() + "\"");
+    }
+    // The chunk of xsd:string holds "plain" and "other", and the rewritten
+    // one "plain" alone. The node of "other" stays in the adjacency, as the
+    // subject of `other q a`.
+    rewrite_values(saved, written, [](zelph::network::ValueChunk::Builder chunk)
+                   {
+        if (chunk.getChunkIndex() != 0) return;
+        const std::string plain = "plain";
+        chunk.initNodes(1).set(0, value_class);
+        chunk.initEnds(1).set(0, static_cast<std::uint32_t>(plain.size()));
+        chunk.setText(kj::arrayPtr(reinterpret_cast<const kj::byte*>(plain.data()), plain.size())); });
+    fs::remove(saved);
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+
+    const Held& plain = held[0];
+    const Held& other = held[3];
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load \"" + written.string() + "\"");
+    fs::remove(written);
+
+    CHECK(any_event_contains(collector, "Value nodes without their texts: 1 (the value section of the file holds no value for them)"));
+    CHECK(graph->exists(other.node));
+    CHECK_FALSE(graph->literal_parts(other.node).has_value());
+    CHECK(graph->format(other.node) == "\"??\"^^??");
+    CHECK(graph->literal_count() == held.size() - 1);
+
+    const std::string no_creation =
+        "Refused to create a value node: the network holds 1 value node without its text (the file that the network was loaded from holds no value for it), so the graph "
+        "does not know the literal of every value node it holds, and the new node could be a second node for one of those literals. No value node is created while the "
+        "network holds one without its text.";
+    const std::string no_save = "the save would write 1 value node without its text, since the file that the network was loaded from holds no value for it. A file holds the text "
+                                "of each of its value nodes: one that lacked a text would load as a whole network, in which the literal of that node could get a second node.";
+
+    SUBCASE("a literal with its text is found, and no value node is created")
+    {
+        CHECK(graph->literal(plain.lexical, plain.datatype) == plain.node);
+        // The literal whose text is missing would get a second node.
+        CHECK_THROWS_WITH_AS(graph->literal(other.lexical, other.datatype), no_creation.c_str(), std::runtime_error);
+        CHECK_THROWS_WITH_AS(graph->literal("new", xsd_string), no_creation.c_str(), std::runtime_error);
+        CHECK_THROWS_WITH(interactive.process(def_literal("v", "new", xsd_string)), doctest::Contains(no_creation));
+        CHECK(graph->literal_count() == held.size() - 1);
+    }
+    SUBCASE("a save is refused before its target is opened, with the number of such nodes")
+    {
+        CHECK_THROWS_WITH(interactive.process(".save \"" + target.string() + "\""), doctest::Contains("Refused to save to '" + target.string() + "': " + no_save));
+        CHECK(read_file(target) == "an earlier network");
+        CHECK_THROWS_WITH(interactive.process("%(zelph/save \"" + target.generic_string() + "\")"), doctest::Contains(no_save));
+        CHECK(read_file(target) == "an earlier network");
+    }
+    SUBCASE("a save of selected predicates is refused for the nodes it keeps, and writes without them")
+    {
+        // The statement `other q a` holds the node without its text.
+        CHECK_THROWS_WITH(interactive.process(".save-predicates \"" + target.string() + "\" q"), doctest::Contains("Refused to save to '" + target.string() + "': " + no_save));
+        CHECK(read_file(target) == "an earlier network");
+
+        // A slice of `p` keeps "plain" and leaves that node behind: it is
+        // written, and its file loads as a network that creates value nodes.
+        CHECK_NOTHROW(interactive.process(".save-predicates \"" + target.string() + "\" p"));
+        collector.clear();
+        interactive.process(".load \"" + target.string() + "\"");
+        CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+        CHECK(graph->find_literal(plain.lexical, plain.datatype) == plain.node);
+        CHECK(graph->literal("new", xsd_string) == (value_class | held.size()));
+    }
+    SUBCASE("once the node is gone, a value node is created and the network is saved")
+    {
+        interactive.process(".remove " + std::to_string(other.node));
+        REQUIRE_FALSE(graph->exists(other.node));
+        CHECK(graph->literal("new", xsd_string) == (value_class | held.size()));
+        CHECK_NOTHROW(interactive.process(".save \"" + target.string() + "\""));
+        CHECK(read_file(target) != "an earlier network");
+    }
+    fs::remove(target);
+}
+
+// A graph that holds value nodes without their texts is written by no save:
+// its file would hold the nodes in its adjacency and no value for them, and
+// would load as a whole network, in which nothing says that literals of the
+// first file are missing and each of them would get a second node. The
+// partial mode of a session keeps it from saving a view, and such a graph is
+// reached beside it: after a load that was refused within the value section,
+// which leaves the adjacency and a part of the texts, and by a program that
+// loads a view through the library. The refusal comes before the target is
+// opened, with the number of such nodes and the reason they have no text.
+TEST_CASE("value nodes: a save refuses a network that holds a value node without its text")
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_unsaved_saved.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_unsaved_rewritten.bin";
+    const fs::path target  = fs::temp_directory_path() / "zelph_value_nodes_unsaved_target.bin";
+    fs::remove(saved);
+    fs::remove(written);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        build_values(interactive);
+        interactive.process(".save \"" + saved.string() + "\"");
+    }
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+    const std::string consequence = ". A file holds the text of each of its value nodes: one that lacked a text would load as a whole network, in which the literal of that node "
+                                    "could get a second node.";
+
+    SUBCASE("after a load that was refused within the value section")
+    {
+        // The third chunk, the language-tagged strings, is refused, and the
+        // load has read the adjacency and the two chunks ahead of it by
+        // then: one value node is left without its text.
+        rewrite_values(saved, written, [](zelph::network::ValueChunk::Builder chunk)
+                       {
+            if (chunk.getChunkIndex() == 2) chunk.getTags().set(0, "DE"); });
+
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        CHECK_THROWS(interactive.process(".load \"" + written.string() + "\""));
+        CHECK(interactive.graph()->literal_count() == 3);
+
+        const std::string refusal = "Refused to save to '" + target.string() + "': the save would write 1 value node without its text, since the last load was refused after it "
+                                                                               "had discarded the network of the session, and the graph holds only what that load had read"
+                                  + consequence;
+        CHECK_THROWS_WITH(interactive.process(".save \"" + target.string() + "\""), doctest::Contains(refusal.c_str()));
+        CHECK(read_file(target) == "an earlier network");
+    }
+    SUBCASE("a view that a program loads through the library")
+    {
+        Zelph                    z([](const zelph::io::OutputEvent&) {});
+        Zelph::BinChunkSelection selection;
+        selection.values_explicit = true;
+        std::string texts;
+        std::size_t textless = 0;
+        SUBCASE("without the value section")
+        {
+            texts    = "the save would write 4 value nodes without their texts, since the network was loaded with 0 of the 3 chunks of the value section of its file";
+            textless = 4;
+        }
+        SUBCASE("with one chunk of it")
+        {
+            selection.values = {1};
+            texts            = "the save would write 3 value nodes without their texts, since the network was loaded with 1 of the 3 chunks of the value section of its file";
+            textless         = 3;
+        }
+        z.load_from_file(saved.string(), selection, false);
+        CHECK(z.literal_count() == 4 - textless);
+        CHECK_THROWS_WITH_AS(z.save_to_file(target.string()), ("Refused to save to '" + target.string() + "': " + texts + consequence).c_str(), std::runtime_error);
+        CHECK(read_file(target) == "an earlier network");
+    }
+    SUBCASE("a view with every text is saved, and its file is the network")
+    {
+        {
+            Zelph                    z([](const zelph::io::OutputEvent&) {});
+            Zelph::BinChunkSelection selection;
+            z.load_from_file(saved.string(), selection, false);
+            CHECK_NOTHROW(z.save_to_file(target.string()));
+        }
+        CHECK(read_file(target) == read_file(saved));
+    }
+    fs::remove(saved);
+    fs::remove(written);
+    fs::remove(target);
+}
+
+// The one way from a view to a save that a session has by its own commands:
+// `.save` is blocked in a partial view, and a dump that is imported into the
+// view adds to the graph and ends the partial mode of the session. The value
+// nodes of the view stay without their texts through the import, so the save
+// that follows is refused for them, with the chunks that the load of the
+// view read as the reason.
+TEST_CASE("value nodes: a dump imported into a view without the value section leaves a network that is not saved")
+{
+    namespace dump_lines  = zelph::test::wikidata_dump;
+    const fs::path saved  = fs::temp_directory_path() / "zelph_value_nodes_dump_view_saved.bin";
+    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_dump_view_target.bin";
+    const fs::path dump   = dump_lines::write_lines("zelph_value_nodes_dump_view", {dump_lines::entity("Q1", dump_lines::text("en", "one"), dump_lines::claim("P31", "Q2"))});
+    fs::remove(saved);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        build_values(interactive);
+        interactive.process(".save \"" + saved.string() + "\"");
+    }
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process(".load-partial \"" + saved.string() + "\" values=none");
+    CHECK_THROWS_WITH(interactive.process(".save \"" + target.string() + "\""), doctest::Contains("Blocked in partial load mode"));
+
+    interactive.process(".load \"" + dump.string() + "\"");
+    CHECK(dump_lines::entity_node(interactive, "Q1") != 0);
+    const std::string refusal = "Refused to save to '" + target.string() + "': the save would write 4 value nodes without their texts, since the network was loaded with 0 of the 3 chunks "
+                                                                           "of the value section of its file. A file holds the text of each of its value nodes";
+    CHECK_THROWS_WITH(interactive.process(".save \"" + target.string() + "\""), doctest::Contains(refusal.c_str()));
+    CHECK(read_file(target) == "an earlier network");
+    // Nor is a value node created in it.
+    CHECK_THROWS_WITH(interactive.graph()->literal("new", xsd_string), doctest::Contains("the network was loaded with 0 of the 3 chunks of the value section of its file"));
+
+    fs::remove(saved);
+    fs::remove(target);
+    dump_lines::remove_dump(dump);
+}
+
+namespace
+{
+    // The network of the three cases below: more nodes than a chunk holds, so
+    // that each side of the adjacency takes two chunks, and behind them all,
+    // where a save puts the value nodes, three of them. The statements over
+    // the three stand in the first chunk. The nodes that fill it are created
+    // through the library, as in the other cases that need a second chunk.
+    struct StatementsAhead
+    {
+        Node population{0}; // the object of one statement
+        Node founded{0};    // the object of two statements
+        Node motto{0};      // the subject of a statement
+    };
+
+    // Saves that network to `file`, with the first `in_first_chunk` of the
+    // value nodes at the end of the first chunk of each side.
+    StatementsAhead save_statements_ahead(const fs::path& file, const std::size_t in_first_chunk)
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        const StatementsAhead       values{graph->literal("1910683", xsd_integer), graph->literal("0808", xsd + "gYear"), graph->literal("Tor zur Welt", lang_string, "de")};
+
+        const Node hamburg = graph->node("hamburg");
+        graph->fact(hamburg, graph->node("population"), {values.population});
+        graph->fact(hamburg, graph->node("founded"), {values.founded});
+        graph->fact(graph->node("altona"), graph->node("founded"), {values.founded});
+        graph->fact(values.motto, graph->node("motto-of"), {hamburg});
+        graph->fact(hamburg, graph->node("twin"), {graph->node("chicago")});
+
+        while (graph->node_map_state().entries + in_first_chunk < zelph::network::serialization::chunk_entries)
+            graph->var();
+        interactive.process(".save \"" + file.string() + "\"");
+        collector.clear();
+        interactive.process(".stat-file \"" + file.string() + "\"");
+        REQUIRE(any_output_contains(collector, "Left Chunks: 2"));
+        REQUIRE(any_output_contains(collector, "Right Chunks: 2"));
+        REQUIRE(any_output_contains(collector, "Value Chunks: 3"));
+        return values;
+    }
+
+    // What refuses the save of a network to `target`; `texts` says how many
+    // value nodes lack their texts, and why.
+    std::string textless_save_refusal(const fs::path& target, const std::string& texts)
+    {
+        return "Refused to save to '" + target.string() + "': the save would write " + texts
+             + ". A file holds the text of each of its value nodes: one that lacked a text would load as a whole network, in which the literal of that node could get a "
+               "second node.";
+    }
+}
+
+// The value nodes stand last in both sections of the adjacency, so in a file
+// of more than a million nodes they stand in the last chunk of each, and a
+// view of the first chunks holds the statements over them without the nodes:
+// an id among the neighbours of a statement is all that the view has of such
+// a value node, neither its adjacency nor its text. The load counts the value
+// nodes whose adjacency it read, and that count does not see the others. A
+// save that went by the count alone wrote their statements, and the file
+// loaded as a whole network without a word about a missing text, in which the
+// statements answered `"??"^^??` and literal() made a second node for a
+// literal of the first file. A save therefore refuses for each value node
+// without its text whose id it would write, wherever the id stands, and names
+// their number, each of them counted once.
+//
+// The way of a session from the view to the save is the one of the case
+// above. Here the first chunk of each side ends with the first value node, so
+// that the view holds one of the three itself and statements over all.
+TEST_CASE("value nodes: a save refuses statements over value nodes that the network does not hold" * doctest::test_suite("slow"))
+{
+    namespace dump_lines  = zelph::test::wikidata_dump;
+    const fs::path saved  = fs::temp_directory_path() / "zelph_value_nodes_ahead_saved.bin";
+    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_ahead_target.bin";
+    const fs::path dump   = dump_lines::write_lines("zelph_value_nodes_ahead", {dump_lines::entity("Q1", dump_lines::text("en", "one"), dump_lines::claim("P31", "Q2"))});
+    const auto     values = save_statements_ahead(saved, 1);
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load-partial \"" + saved.string() + "\" left=0 right=0 values=none");
+    fs::remove(saved);
+
+    // The load counts the one value node it holds, and an answer shows the
+    // others in the same form.
+    CHECK(graph->exists(values.population));
+    CHECK_FALSE(graph->exists(values.founded));
+    CHECK_FALSE(graph->exists(values.motto));
+    CHECK(any_event_contains(collector, "Value nodes without their texts: 1 (the load read 0 of the 3 chunks of the value section)"));
+    CHECK(answer_of(collector, interactive, "hamburg population X") == "hamburg population \"??\"^^??");
+    CHECK(answer_of(collector, interactive, "hamburg founded X") == "hamburg founded \"??\"^^??");
+    CHECK(answer_of(collector, interactive, "X motto-of hamburg") == "\"??\"^^?? motto-of hamburg");
+
+    interactive.process(".load \"" + dump.string() + "\"");
+    const std::string reason = ", since the network was loaded with 0 of the 3 chunks of the value section of its file";
+    CHECK_THROWS_WITH(interactive.process(".save \"" + target.string() + "\""),
+                      doctest::Contains(textless_save_refusal(target, "3 value nodes without their texts" + reason).c_str()));
+    CHECK(read_file(target) == "an earlier network");
+
+    // A save of selected predicates is refused for the value nodes it keeps,
+    // here the one that both statements of `founded` name, and writes where
+    // it keeps none.
+    CHECK_THROWS_WITH(interactive.process(".save-predicates \"" + target.string() + "\" founded"),
+                      doctest::Contains(textless_save_refusal(target, "1 value node without its text" + reason).c_str()));
+    CHECK(read_file(target) == "an earlier network");
+    CHECK_NOTHROW(interactive.process(".save-predicates \"" + target.string() + "\" twin"));
+    interactive.process(".load \"" + target.string() + "\"");
+    CHECK(answer_of(collector, interactive, "hamburg P X") == "hamburg twin chicago");
+
+    fs::remove(target);
+    dump_lines::remove_dump(dump);
+}
+
+// A program that loads such a view through the library is in no partial mode,
+// and it may load one side of the adjacency alone. The left side of a
+// statement names its subject, and the right side its subject and its
+// objects, so each side names value nodes by itself. And a value node whose
+// text was read has it for a statement as well, although the view does not
+// hold the node: what the save asks for is the text.
+TEST_CASE("value nodes: a save reads both sides of a statement for value nodes without their texts" * doctest::test_suite("slow"))
+{
+    const fs::path saved  = fs::temp_directory_path() / "zelph_value_nodes_ahead_sides.bin";
+    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_ahead_sides_target.bin";
+    save_statements_ahead(saved, 1);
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+
+    const auto refused = [&](const std::vector<std::uint32_t>& left, const std::vector<std::uint32_t>& right, const std::vector<std::uint32_t>& values, const std::string& texts)
+    {
+        CAPTURE(texts);
+        Zelph::BinChunkSelection selection;
+        selection.left            = left;
+        selection.right           = right;
+        selection.values          = values;
+        selection.left_explicit   = true;
+        selection.right_explicit  = true;
+        selection.values_explicit = true;
+        Zelph z([](const zelph::io::OutputEvent&) {});
+        z.load_from_file(saved.string(), selection, false);
+        CHECK_THROWS_WITH_AS(z.save_to_file(target.string()), textless_save_refusal(target, texts).c_str(), std::runtime_error);
+        CHECK(read_file(target) == "an earlier network");
+    };
+    const std::string none = ", since the network was loaded with 0 of the 3 chunks of the value section of its file";
+    const std::string one  = ", since the network was loaded with 1 of the 3 chunks of the value section of its file";
+
+    // Both sides with the chunk of xsd:gYear, which holds the text of the
+    // value node that two statements name.
+    refused({0}, {0}, {1}, "2 value nodes without their texts" + one);
+    // The view of one side holds the first value node by that side.
+    refused({0}, {}, {}, "2 value nodes without their texts" + none);
+    refused({}, {0}, {}, "3 value nodes without their texts" + none);
+
+    fs::remove(saved);
+    fs::remove(target);
+}
+
+// An engine without value nodes loads a file with a value section and saves
+// it without the section and without the literal counter, with the value
+// nodes in the adjacency. A load refuses such a file at the first of them,
+// and a view that leaves out the chunks in which they stand is loaded. By its
+// header the file lacks nothing, and the value store of the view has never
+// held a value, so neither says that a text is missing: the statements do.
+TEST_CASE("value nodes: a save refuses the statements over value nodes in a view of an older engine's file" * doctest::test_suite("slow"))
+{
+    const fs::path saved  = fs::temp_directory_path() / "zelph_value_nodes_ahead_newer.bin";
+    const fs::path older  = fs::temp_directory_path() / "zelph_value_nodes_ahead_older.bin";
+    const fs::path target = fs::temp_directory_path() / "zelph_value_nodes_ahead_older_target.bin";
+    save_statements_ahead(saved, 0);
+    rewrite_values(saved, older, [](zelph::network::ValueChunk::Builder) {}, [](zelph::network::ZelphImpl::Builder header)
+                   {
+        header.setLiteralCounter(0);
+        header.setValueChunkCount(0); });
+    fs::remove(saved);
+    std::ofstream(target, std::ios::binary) << "an earlier network";
+
+    Zelph::BinChunkSelection selection;
+    selection.left           = {0};
+    selection.right          = {0};
+    selection.left_explicit  = true;
+    selection.right_explicit = true;
+    Zelph z([](const zelph::io::OutputEvent&) {});
+    z.load_from_file(older.string(), selection, false);
+    fs::remove(older);
+    CHECK_THROWS_WITH_AS(z.save_to_file(target.string()),
+                         textless_save_refusal(target, "3 value nodes without their texts, since the file that the network was loaded from holds no value for them").c_str(),
+                         std::runtime_error);
+    CHECK(read_file(target) == "an earlier network");
+    fs::remove(target);
+}
+
+// A view may hold one side of the adjacency alone, and a program that loads
+// such a view through the library and saves it writes a file with that side
+// alone. A whole load of the file is no partial load, so every command is
+// open on the network it leaves, whose value nodes hold one side like every
+// node of it. The counts of absent sides cover the array of value nodes as
+// they cover the node map: a value node that is removed takes its absent
+// side out of them, or the network would count a node less than it holds
+// and a save would lay out a section with an entry too few. And a node
+// exists by its left side: the walk over the value nodes gives those with a
+// left side and no other, or .cleanup would remove nodes that the view of
+// the right sides does not hold.
+TEST_CASE("value nodes: a file of one side of the adjacency loads whole, and its value nodes are removed and saved like the others")
+{
+    const fs::path whole = fs::temp_directory_path() / "zelph_value_nodes_sides_whole.bin";
+    const fs::path view  = fs::temp_directory_path() / "zelph_value_nodes_sides_view.bin";
+    const fs::path again = fs::temp_directory_path() / "zelph_value_nodes_sides_again.bin";
+    fs::remove(whole);
+    fs::remove(view);
+    fs::remove(again);
+
+    Node        held = 0, loose = 0;
+    std::size_t nodes = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        held                              = graph->literal("held", xsd_string);
+        // No statement holds this one, so .cleanup removes it.
+        loose = graph->literal("loose", xsd_string);
+        graph->fact(graph->node("a"), graph->node("p"), {held});
+        nodes = graph->count();
+        interactive.process(".save \"" + whole.string() + "\"");
+    }
+
+    bool left = false;
+    SUBCASE("the left sides")
+    {
+        left = true;
+    }
+    SUBCASE("the right sides")
+    {
+        left = false;
+    }
+    {
+        // The view holds every text, so it is saved.
+        Zelph                    z([](const zelph::io::OutputEvent&) {});
+        Zelph::BinChunkSelection selection;
+        (left ? selection.right_explicit : selection.left_explicit) = true;
+        z.load_from_file(whole.string(), selection, false);
+        z.save_to_file(view.string());
+    }
+    fs::remove(whole);
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load \"" + view.string() + "\"");
+    fs::remove(view);
+
+    // A node exists by its left side: the file of the right sides holds
+    // none, and that of the left sides each.
+    const auto listed = [&]
+    {
+        std::vector<Node> all;
+        for (const Node n : graph->get_all_nodes_view())
+            all.push_back(n);
+        return all;
+    };
+    CHECK(graph->count() == (left ? nodes : 0));
+    CHECK(listed().size() == graph->count());
+    CHECK(graph->exists(held) == left);
+    CHECK(graph->exists(loose) == left);
+    CHECK(graph->literal_count() == 2);
+
+    // .cleanup removes the value node that nothing holds from the left
+    // sides, and finds no node in the right sides.
+    CHECK_NOTHROW(interactive.process(".cleanup"));
+    CHECK_FALSE(graph->exists(loose));
+    CHECK(graph->literal_count() == (left ? 1 : 2));
+    CHECK(graph->find_literal("loose", xsd_string) == (left ? Node{0} : loose));
+    CHECK(listed().size() == graph->count());
+
+    // The save lays out both sections from the counts: one side holds every
+    // entry that is left, and the other none.
+    collector.clear();
+    CHECK_NOTHROW(interactive.process(".save \"" + again.string() + "\""));
+    const std::size_t entries = left ? graph->count() : nodes;
+    CHECK(any_event_contains(collector, left ? "left size=" + std::to_string(entries) + ", right size=0" : "left size=0, right size=" + std::to_string(entries)));
+    collector.clear();
+    interactive.process(".stat-file \"" + again.string() + "\"");
+    CHECK(any_output_contains(collector, "Chunk Directory: matches the file"));
+    fs::remove(again);
+}
+
+// --- what a load refuses -----------------------------------------------------------
+
+// The literal counter of a file bounds the ids of its value nodes. The array
+// of value nodes has an entry for each sequence number up to the highest one
+// it holds, so an id of the class far above every value node of the file
+// would make the load allocate an entry for each number below it. An id
+// from the counter upward is refused, and so is every id of the class in a
+// file whose header records no counter. A network without value nodes
+// writes such a header, and its file holds no id of the class. The file
+// that holds one beside it is what an engine without value nodes saves from
+// a network that it loaded with value nodes: it writes them without their
+// texts and without the counter, and the refusal names that engine.
+//
+// The tests write the file from a saved network, with the id of a named node
+// replaced by one of the class of value nodes. Such a node has an entry on
+// both sides, and each side refuses it by itself: a complete load meets it
+// on the left side, which it reads first, and only a load that leaves this
+// side out meets it on the right.
+TEST_CASE("value nodes: a load refuses an id of the class of value nodes that is not below the literal counter")
 {
     const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_saved_for_rewrite.bin";
     const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_in_adjacency.bin";
     fs::remove(saved);
     fs::remove(written);
 
-    constexpr Node value = value_class | 5;
+    Node        value = 0;
+    std::string refusal;
+    SUBCASE("in a file without a counter")
+    {
+        value = value_class | 5;
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            interactive.process("a p b");
+            interactive.process(".save \"" + saved.string() + "\"");
+            const Node b = interactive.graph()->get_node("b");
+            REQUIRE(b != 0);
+            rewrite_adjacency(saved, written, [&](const Node id)
+                              { return id == b ? value : id; });
+        }
+        refusal = "The file holds node " + std::to_string(value) + ", whose id is of the class of value nodes (literals), but its header records no literal counter, "
+                                                                   "below which every value node of a file lies. An engine without value nodes writes such a file when it "
+                                                                   "saves a network that it loaded from a file with a value section: it writes the value nodes without "
+                                                                   "their texts and without the counter. ";
+    }
+    SUBCASE("at the counter of the file")
+    {
+        // The file holds four value nodes, with the sequence numbers 0 to 3,
+        // and the counter 4: the first id that is none of its nodes.
+        value = value_class | 4;
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            build_values(interactive);
+            interactive.process(".save \"" + saved.string() + "\"");
+            const Node a = interactive.graph()->get_node("a");
+            REQUIRE(a != 0);
+            rewrite_adjacency(saved, written, [&](const Node id)
+                              { return id == a ? value : id; });
+        }
+        refusal = "The file holds node " + std::to_string(value) + ", whose id is of the class of value nodes (literals) with the sequence number 4, but its header gives 4 "
+                                                                   "as the literal counter, below which every value node of a file lies. ";
+    }
+    fs::remove(saved);
+    refusal += "The previous network was already discarded -- use .new to start over";
+
+    // The left side, which a complete load reads first, and the right side,
+    // which a load without the left side meets.
+    for (const std::string& load : {".load \"" + written.string() + "\"", ".load-partial \"" + written.string() + "\" left=none"})
+    {
+        CAPTURE(load);
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        interactive.process("c q d");
+        CHECK_THROWS_WITH(interactive.process(load), doctest::Contains(refusal.c_str()));
+
+        // The chunks are read once the network of the session is gone, so
+        // the refusal comes too late to keep it, as the message says.
+        CHECK(graph->get_node("c") == 0);
+        CHECK_FALSE(graph->exists(value));
+    }
+    fs::remove(written);
+}
+
+// A chunk of the value section gives positions: the end of each lexical form
+// in its text, the place of a tag among its tags, and, through the sequence
+// number of a node, a record of the store. A load holds a chunk to what a
+// save writes before it follows any of them, and to what the store relies
+// on: one value for a node, one node for a literal, a tag in the lowercase a
+// value node keeps it in. The tests rewrite the chunks of a saved file into
+// what a damaged file, or a writer other than the engine, might hold.
+TEST_CASE("value nodes: a load refuses a chunk of the value section that is not what a save writes")
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_saved_chunks.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_rewritten_chunks.bin";
+    fs::remove(saved);
+    fs::remove(written);
     {
         zelph::io::OutputCollector  collector;
         zelph::console::Interactive interactive(collector.sink());
-        interactive.process("a p b");
-        interactive.process(".save " + saved.string());
-        const Node b = interactive.graph()->get_node("b");
-        REQUIRE(b != 0);
-        rewrite_adjacency(saved, written, [b](const Node id)
-                          { return id == b ? value : id; });
+        build_values(interactive);
+        interactive.process(".save \"" + saved.string() + "\"");
     }
+
+    // The three chunks: xsd:string with two values, xsd:integer and
+    // rdf:langString with one each.
+    using Chunk = zelph::network::ValueChunk::Builder;
+    std::function<void(Chunk)>                              change;
+    std::function<void(zelph::network::ZelphImpl::Builder)> header_change;
+    std::string                                             reason;
+    std::string                                             load = ".load";
+    // The chunk that the load refuses, and how many of its values the store
+    // took before the refusal: none, unless the refusal is the store's.
+    std::size_t refused_chunk = 0;
+    std::size_t entered_of_it = 0;
+
+    SUBCASE("the end of a lexical form behind the text")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 0) chunk.getEnds().set(1, 11);
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: the lexical form of node " + std::to_string(value_class | 3)
+               + " ends at byte 11 of a text of 10 bytes, and the one before it at byte 5.";
+    }
+    SUBCASE("the end of a lexical form ahead of the one before it")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 0) chunk.getEnds().set(1, 4);
+        };
+        reason = "ends at byte 4 of a text of 10 bytes, and the one before it at byte 5.";
+    }
+    SUBCASE("a text longer than its lexical forms")
+    {
+        // The last end lies a byte too early, which only the end of the
+        // chunk shows: every value before it passes.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 0) chunk.getEnds().set(1, 9);
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: its text has 10 bytes, and its lexical forms end at byte 9.";
+    }
+    SUBCASE("fewer ends than nodes")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 0) chunk.initEnds(1).set(0, 10);
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: it holds 2 nodes and the ends of 1 lexical forms.";
+    }
+    SUBCASE("nodes that are not in ascending order")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() != 0) return;
+            chunk.getNodes().set(0, value_class | 3);
+            chunk.getNodes().set(1, value_class);
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: node " + std::to_string(value_class) + " does not follow node "
+               + std::to_string(value_class | 3) + " in ascending order.";
+    }
+    SUBCASE("a node that is no value node")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 0) chunk.getNodes().set(0, 7);
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: it holds node 7, whose id is not of the class of value nodes.";
+    }
+    SUBCASE("a node from the literal counter upward")
+    {
+        // The adjacency of the file holds no such node, so the load meets
+        // it in the value section.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.getNodes().set(0, value_class | 4);
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: it holds node " + std::to_string(value_class | 4)
+                      + " with the sequence number 4, but the header gives 4 as the literal counter, below which every value node of a file lies.";
+        refused_chunk = 1;
+    }
+    SUBCASE("a node that an earlier chunk gave a value")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.getNodes().set(0, value_class);
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: value node " + std::to_string(value_class) + " stands in the value section twice.";
+        refused_chunk = 1;
+    }
+    SUBCASE("a literal that two nodes hold")
+    {
+        // The second value of the first chunk gets the text of the first,
+        // under the same datatype: "plain" twice.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() != 0) return;
+            const std::string twice = "plainplain";
+            chunk.setText(kj::arrayPtr(reinterpret_cast<const kj::byte*>(twice.data()), twice.size()));
+        };
+        reason = "The file holds values chunk 0 in a form that cannot be loaded: value nodes " + std::to_string(value_class) + " and " + std::to_string(value_class | 3)
+               + " hold the same literal, and a literal has a single node.";
+        // That two nodes hold one literal is what the content index finds
+        // when it takes the second of them: the first is in the store.
+        entered_of_it = 1;
+    }
+    SUBCASE("a tag index beyond the tags of the chunk")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 2) chunk.getTagIndex().set(0, 1);
+        };
+        reason        = "The file holds values chunk 2 in a form that cannot be loaded: node " + std::to_string(value_class | 2) + " names tag 1 of the 1 the chunk holds.";
+        refused_chunk = 2;
+    }
+    SUBCASE("a tag that is not in lowercase")
+    {
+        // literal() keeps a tag in lowercase and looks one up in lowercase:
+        // under "DE", the node would be found by no lookup, and its literal
+        // would get a second node.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 2) chunk.getTags().set(0, "DE");
+        };
+        reason        = "The file holds values chunk 2 in a form that cannot be loaded: the language tag \"DE\" is not one a value node keeps, which is in lowercase and not empty.";
+        refused_chunk = 2;
+    }
+    SUBCASE("an empty tag")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 2) chunk.getTags().set(0, "");
+        };
+        reason        = "the language tag \"\" is not one a value node keeps, which is in lowercase and not empty.";
+        refused_chunk = 2;
+    }
+    SUBCASE("a language-tagged string without the index of its tag")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 2) chunk.initTagIndex(0);
+        };
+        reason        = "The file holds values chunk 2 in a form that cannot be loaded: its values are language-tagged strings, and it names the tags of 0 of its 1 nodes.";
+        refused_chunk = 2;
+    }
+    SUBCASE("tags in a chunk of another datatype")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.initTags(1).set(0, "de");
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: it holds language tags, which only a chunk of the datatype <" + lang_string + "> does.";
+        refused_chunk = 1;
+    }
+    SUBCASE("the index of a tag in a chunk of another datatype")
+    {
+        // No tag is there for the index to name: a chunk of another
+        // datatype holds neither tags nor a tag index.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.initTagIndex(1).set(0, 0);
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: it holds language tags, which only a chunk of the datatype <" + lang_string + "> does.";
+        refused_chunk = 1;
+    }
+    SUBCASE("a chunk without a datatype")
+    {
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.setDatatype("");
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: it names no datatype.";
+        refused_chunk = 1;
+    }
+    SUBCASE("chunks that are not in the order of the section")
+    {
+        // The message names the chunk by its place in the section, and the
+        // index that the chunk at that place gives.
+        change = [](Chunk chunk)
+        {
+            if (chunk.getChunkIndex() == 1) chunk.setChunkIndex(2);
+        };
+        reason        = "The file holds values chunk 1 in a form that cannot be loaded: it gives 2 as its index, and the chunks of a section stand in the order of their indices.";
+        refused_chunk = 1;
+    }
+
+    rewrite_values(saved, written, change, header_change);
     fs::remove(saved);
 
-    std::string load;
-    SUBCASE("on the left side")
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    interactive.process("c q d");
+    CHECK_THROWS_WITH(interactive.process(load + " \"" + written.string() + "\""), doctest::Contains((reason + " The previous network was already discarded -- use .new to start over").c_str()));
+    fs::remove(written);
+
+    // The value chunks come last, behind every other section, so the file
+    // has replaced the network of the session by then, and what the refused
+    // load leaves lacks texts: no value node is created in it.
+    CHECK(interactive.graph()->get_node("c") == 0);
+    CHECK_THROWS_WITH_AS(interactive.graph()->literal("new", xsd_string), refused_load_refusal.c_str(), std::runtime_error);
+
+    // A chunk is refused before its first value is entered: the store holds
+    // the values of the chunks ahead of it and none of its own. A value that
+    // was entered ahead of the check stood in the store under the text that
+    // the wrong number gave it, "othe" for "other" where the last end lies a
+    // byte too early. What only the store finds comes while the values are
+    // entered, and leaves those before it.
+    const std::size_t values_ahead[] = {0, 2, 3};
+    CHECK(interactive.graph()->literal_count() == values_ahead[refused_chunk] + entered_of_it);
+    CHECK(interactive.graph()->find_literal("othe", xsd_string) == 0);
+}
+
+// The second bound of a chunk, 256 MiB of lexical forms: a load refuses a
+// chunk with a byte more, which no save writes, before it enters a value of
+// it. The value store takes no lexical form above the same bound, so a
+// chunk beyond it holds a literal that the network could not have created.
+// The text is zero bytes, which the packing of the file reduces to a few
+// hundred kilobytes; the test holds the 256 MiB twice while it runs, as the
+// message it writes and as the one the load reads.
+TEST_CASE("value nodes: a load refuses a chunk with more text than a chunk holds" * doctest::test_suite("slow"))
+{
+    const fs::path saved   = fs::temp_directory_path() / "zelph_value_nodes_text_bound_saved.bin";
+    const fs::path written = fs::temp_directory_path() / "zelph_value_nodes_text_bound.bin";
+    fs::remove(saved);
+    fs::remove(written);
     {
-        load = ".load " + written.string();
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.graph()->literal("42", xsd_integer);
+        interactive.process(".save \"" + saved.string() + "\"");
     }
-    SUBCASE("on the right side")
+    rewrite_values(saved, written, [](zelph::network::ValueChunk::Builder chunk)
+                   {
+        const auto bytes = static_cast<unsigned>(zelph::network::serialization::value_chunk_text_bytes + 1);
+        chunk.initText(bytes);
+        chunk.getEnds().set(0, bytes); });
+    fs::remove(saved);
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    CHECK_THROWS_WITH(interactive.process(".load \"" + written.string() + "\""),
+                      doctest::Contains("The file holds values chunk 0 in a form that cannot be loaded: it holds 268435457 bytes of lexical forms, more than a chunk holds (268435456)."));
+    fs::remove(written);
+    CHECK(interactive.graph()->literal_count() == 0);
+}
+
+// A chunk holds at most a million values and 256 MiB of lexical forms, and a
+// load holds a chunk to both: the text of a chunk is one blob, which a load
+// reads whole.
+TEST_CASE("value nodes: the bounds of a chunk of the value section" * doctest::test_suite("slow"))
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_two_chunks.bin";
+    fs::remove(file);
+
+    // One value more than a chunk holds, all of one datatype.
+    constexpr std::size_t values = zelph::network::serialization::chunk_entries + 1;
     {
-        load = ".load-partial " + written.string() + " left=none";
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        for (std::size_t i = 0; i < values; ++i)
+            graph->literal(std::to_string(i), xsd_integer);
+        interactive.process(".save \"" + file.string() + "\"");
+        collector.clear();
+        interactive.process(".stat-file \"" + file.string() + "\"");
+        CHECK(any_output_contains(collector, "Value Chunks: 2"));
+        CHECK(any_output_contains(collector, "Chunk Directory: matches the file"));
     }
 
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     auto* const                 graph = interactive.graph();
-    interactive.process("c q d");
-    CHECK_THROWS_WITH(interactive.process(load),
-                      doctest::Contains("The file holds node " + std::to_string(value) + ", whose id is of the class of value nodes (literals): this engine stores no value node in a .bin and reads none from one. "
-                                                                                         "The previous network was already discarded -- use .new to start over"));
-    fs::remove(written);
+    interactive.process(".load \"" + file.string() + "\"");
+    CHECK(graph->literal_count() == values);
+    CHECK(parts_of(graph, value_class).lexical == "0");
+    CHECK(parts_of(graph, value_class | (values - 1)).lexical == std::to_string(values - 1));
+    CHECK(graph->find_literal(std::to_string(values - 1), xsd_integer) == (value_class | (values - 1)));
 
-    // The chunks are read once the network of the session is gone, so the
-    // refusal comes too late to keep it, as the message says.
-    CHECK(graph->get_node("c") == 0);
-    CHECK_FALSE(graph->exists(value));
-    CHECK(graph->literal_count() == 0);
+    SUBCASE("a chunk with more values than a chunk holds is refused")
+    {
+        // The two chunks of the file as one, which no save writes: the
+        // second is emptied into the first.
+        const fs::path             written = fs::temp_directory_path() / "zelph_value_nodes_one_chunk.bin";
+        std::vector<std::uint64_t> nodes;
+        std::vector<std::uint32_t> ends;
+        std::string                text;
+        rewrite_values(file, written, [&](zelph::network::ValueChunk::Builder chunk)
+                       {
+            const std::uint32_t before = static_cast<std::uint32_t>(text.size());
+            for (const std::uint64_t node : chunk.getNodes())
+                nodes.push_back(node);
+            for (const std::uint32_t end : chunk.getEnds())
+                ends.push_back(before + end);
+            text.append(reinterpret_cast<const char*>(chunk.getText().begin()), chunk.getText().size());
+            if (chunk.getChunkIndex() == 0) return;
+
+            auto all_nodes = chunk.initNodes(static_cast<unsigned>(nodes.size()));
+            auto all_ends  = chunk.initEnds(static_cast<unsigned>(ends.size()));
+            for (unsigned i = 0; i < nodes.size(); ++i)
+            {
+                all_nodes.set(i, nodes[i]);
+                all_ends.set(i, ends[i]);
+            }
+            chunk.setText(kj::arrayPtr(reinterpret_cast<const kj::byte*>(text.data()), text.size())); });
+
+        CHECK_THROWS_WITH(interactive.process(".load-partial \"" + written.string() + "\" values=1"),
+                          doctest::Contains("The file holds values chunk 1 in a form that cannot be loaded: it holds " + std::to_string(values) + " values, more than a chunk holds (1000000)."));
+        fs::remove(written);
+    }
+    fs::remove(file);
 }
 
 // --- threads ---------------------------------------------------------------------
@@ -2132,14 +3871,19 @@ TEST_CASE("value nodes: threads that find and create literals at once get one no
 // --- the value store -------------------------------------------------------------
 
 // The value node's record occupies 16 bytes, and its widths bound what the
-// store holds: a lexical form under 2^32 bytes, 2^48 bytes of text, 2^24
-// datatypes, and an equal number of tags. A literal beyond a bound is
-// refused with a message, as a silent wrap of an index would give it the
-// text or datatype of a different value.
-TEST_CASE("value store: the bounds are those of the record's widths")
+// store holds: 2^48 bytes of text, 2^24 datatypes, and an equal number of
+// tags. A literal beyond a bound is refused with a message, as a silent
+// wrap of an index would give it the text or datatype of a different value.
+// A lexical form is bounded below the 2^32 - 1 bytes that the record could
+// name, by the text that a chunk of the value section of a file holds: with
+// the same number for both, every value the store takes fits a chunk, and
+// the layout of the section (ValueStore::plan_section) has nothing to
+// refuse.
+TEST_CASE("value store: the bounds are those of the record's widths, and of a chunk for a lexical form")
 {
     const ValueStore::Limits limits;
-    CHECK(limits.lexical_bytes == 0xFFFFFFFFull);
+    CHECK(limits.lexical_bytes == zelph::network::serialization::value_chunk_text_bytes);
+    CHECK(limits.lexical_bytes == 256ull * 1024 * 1024);
     CHECK(limits.text_bytes == (std::uint64_t{1} << 48));
     CHECK(limits.datatypes == (std::uint32_t{1} << 24));
     CHECK(limits.tags == (std::uint32_t{1} << 24));
@@ -2266,6 +4010,335 @@ TEST_CASE("value store: an emptied store has its whole room again")
     CHECK(parts.lexical == "1234");
     CHECK(parts.datatype == tagged);
     CHECK(parts.tag == "it");
+}
+
+// A file holds each value under the id it had in the session that saved it,
+// and the statements of the file name the node by that id. A load therefore
+// enters a value at the sequence number of its id, in the order of the
+// chunks, which is by datatype and not by id, and it sets the counter to that
+// of the file, so that the numbers between the values and the counter, which
+// took no value, are not given out again.
+TEST_CASE("value store: a load enters each value under the id of its file")
+{
+    ValueStore        store;
+    const std::string a      = "http://example.org/a";
+    const std::string tagged = std::string(ValueStore::lang_string);
+    const Node        id     = ValueStore::id_class;
+
+    store.set_counter(6);
+    CHECK(store.counter() == 6);
+    CHECK(store.next_id() == (id | 6));
+
+    const std::uint32_t datatype = store.datatype_index(a);
+    const std::uint32_t strings  = store.datatype_index(tagged);
+    const std::uint32_t de       = store.tag_index("de");
+    // A datatype and a tag are entered once, and found from then on.
+    CHECK(store.datatype_index(a) == datatype);
+    CHECK(store.tag_index("de") == de);
+    CHECK(store.tagged(strings));
+    CHECK_FALSE(store.tagged(datatype));
+
+    store.load(id | 4, datatype, 0, "four");
+    store.load(id | 1, datatype, 0, std::string_view("o\0e", 3));
+    store.load(id | 3, strings, de, "drei");
+    CHECK(store.size() == 3);
+    CHECK(store.counter() == 6);
+
+    ValueStore::Parts parts;
+    REQUIRE(store.parts(id | 4, parts));
+    CHECK(parts.lexical == "four");
+    CHECK(parts.datatype == a);
+    CHECK(parts.tag.empty());
+    REQUIRE(store.parts(id | 1, parts));
+    CHECK(parts.lexical == std::string("o\0e", 3));
+    REQUIRE(store.parts(id | 3, parts));
+    CHECK(parts.lexical == "drei");
+    CHECK(parts.datatype == tagged);
+    CHECK(parts.tag == "de");
+
+    // The content index holds each of them.
+    CHECK(store.find("four", a, "") == (id | 4));
+    CHECK(store.find(std::string_view("o\0e", 3), a, "") == (id | 1));
+    CHECK(store.find("drei", tagged, "de") == (id | 3));
+    CHECK(store.find("drei", a, "") == 0);
+
+    // The numbers that the file gave no value hold none.
+    CHECK_FALSE(store.holds(id));
+    CHECK_FALSE(store.holds(id | 2));
+    CHECK_FALSE(store.holds(id | 5));
+
+    SUBCASE("the next value node takes the counter, behind the numbers that took no value")
+    {
+        CHECK(store.add("new", a, "") == (id | 6));
+        CHECK(store.counter() == 7);
+        CHECK_FALSE(store.holds(id | 5));
+        REQUIRE(store.parts(id | 6, parts));
+        CHECK(parts.lexical == "new");
+        CHECK(store.find("new", a, "") == (id | 6));
+        CHECK(store.add("next", a, "") == (id | 7));
+        CHECK(store.size() == 5);
+    }
+
+    SUBCASE("an id that is no value node below the counter is refused")
+    {
+        CHECK_THROWS_AS(store.load(id | 6, datatype, 0, "x"), std::invalid_argument);
+        CHECK_THROWS_AS(store.load(7, datatype, 0, "x"), std::invalid_argument);
+        CHECK(store.size() == 3);
+        CHECK(store.find("x", a, "") == 0);
+    }
+
+    SUBCASE("a node that holds a value is refused")
+    {
+        const std::uint64_t bytes = store.text_bytes();
+        CHECK_THROWS_WITH_AS(store.load(id | 4, datatype, 0, "again"), ("value node " + std::to_string(id | 4) + " stands in the value section twice").c_str(), std::invalid_argument);
+        REQUIRE(store.parts(id | 4, parts));
+        CHECK(parts.lexical == "four");
+        CHECK(store.find("again", a, "") == 0);
+        CHECK(store.size() == 3);
+        CHECK(store.text_bytes() == bytes);
+    }
+
+    SUBCASE("a literal that another node holds is refused, and the store stays as it was")
+    {
+        const std::uint64_t bytes = store.text_bytes();
+        CHECK_THROWS_WITH_AS(store.load(id | 2, datatype, 0, "four"),
+                             ("value nodes " + std::to_string(id | 4) + " and " + std::to_string(id | 2) + " hold the same literal, and a literal has a single node").c_str(),
+                             std::invalid_argument);
+        CHECK_FALSE(store.holds(id | 2));
+        CHECK(store.size() == 3);
+        CHECK(store.text_bytes() == bytes);
+        CHECK(store.find("four", a, "") == (id | 4));
+
+        // The same text under another datatype, and under another tag, is
+        // another literal.
+        CHECK_NOTHROW(store.load(id | 2, strings, de, "four"));
+        CHECK_NOTHROW(store.load(id, strings, store.tag_index("en"), "drei"));
+        CHECK(store.size() == 5);
+        CHECK(store.find("drei", tagged, "en") == id);
+    }
+
+    SUBCASE("an emptied store has no counter")
+    {
+        store.clear();
+        CHECK(store.counter() == 0);
+        CHECK(store.next_id() == id);
+        CHECK(store.add("first", a, "") == id);
+    }
+}
+
+// The bounds of the store hold for a value that a file brings as for one
+// that a session creates: the record of a value has the same widths.
+TEST_CASE("value store: a load is held to the bounds of the store")
+{
+    ValueStore::Limits limits;
+    limits.lexical_bytes = 8;
+    limits.text_bytes    = 12;
+    limits.datatypes     = 1;
+    limits.tags          = 1;
+    ValueStore store(limits);
+    const Node id = ValueStore::id_class;
+
+    store.set_counter(4);
+    const std::uint32_t strings = store.datatype_index(std::string(ValueStore::lang_string));
+    const std::uint32_t de      = store.tag_index("de");
+    CHECK_THROWS_AS(store.datatype_index("http://example.org/a"), std::length_error);
+    CHECK_THROWS_AS(store.tag_index("en"), std::length_error);
+
+    CHECK_THROWS_AS(store.load(id, strings, de, "123456789"), std::length_error);
+    CHECK_NOTHROW(store.load(id, strings, de, "12345678"));
+    // Eight bytes are in the arena, and five more would pass its twelve.
+    CHECK_THROWS_AS(store.load(id | 1, strings, de, "12345"), std::length_error);
+    CHECK_NOTHROW(store.load(id | 1, strings, de, "1234"));
+    CHECK(store.size() == 2);
+    CHECK(store.text_bytes() == 12);
+    CHECK_FALSE(store.holds(id | 2));
+}
+
+// What a save writes of the store: the values of one datatype in a chunk,
+// in the order of their ids, and a new chunk wherever the next value would
+// pass one of the two bounds of a chunk. The bounds of a file are a million
+// values and 256 MiB of lexical forms; the tests give the layout bounds that
+// seven values reach.
+//
+// The layout names a chunk by its first value and the number of its values,
+// and holds nothing for a single value: a layout that listed the values
+// would take eight bytes for each of them for as long as a save writes,
+// which is 8 GB for 10^9 values, where every other section of a file needs
+// the message of one chunk. The values of the chunks are read from the
+// records (walk_section), through a buffer of a fixed number of sequence
+// numbers, which the tests give sizes from one value upward: whatever the
+// buffer holds, each chunk gets its own values, in ascending order.
+TEST_CASE("value store: the value section is laid out by datatype, in the order of the ids, and cut at the bounds of a chunk")
+{
+    ValueStore        store;
+    const std::string a  = "http://example.org/a";
+    const std::string b  = "http://example.org/b";
+    const Node        id = ValueStore::id_class;
+
+    store.add("aa", a, "");   // 0
+    store.add("b", b, "");    // 1
+    store.add("aaa", a, "");  // 2
+    store.add("", a, "");     // 3
+    store.add("bb", b, "");   // 4
+    store.add("aaaa", a, ""); // 5
+    store.add("a", a, "");    // 6
+
+    const std::function<bool(std::uint64_t)> all = [](const std::uint64_t)
+    { return true; };
+    using Sequences = std::vector<std::uint64_t>;
+    using Chunks    = std::vector<Sequences>;
+
+    // The values of each chunk of a layout, as a save reads them from the
+    // records through a buffer of `buffer_values` sequence numbers.
+    const auto values_of = [](const ValueStore& from, const ValueStore::SectionPlan& plan, const std::size_t buffer_values, const std::function<bool(std::uint64_t)>& kept)
+    {
+        Chunks chunks(plan.chunks.size());
+        auto   walk = from.walk_section(plan, buffer_values, kept);
+        for (std::size_t chunk = 0; chunk < plan.chunks.size(); ++chunk)
+            walk.values(chunk, [&](const std::uint64_t sequence)
+                        { chunks[chunk].push_back(sequence); });
+        return chunks;
+    };
+    // The same for every size of the buffer up to one that holds the whole
+    // section, which all have to agree.
+    const auto read = [&](const ValueStore& from, const ValueStore::SectionPlan& plan, const std::function<bool(std::uint64_t)>& kept)
+    {
+        const Chunks chunks = values_of(from, plan, 1, kept);
+        for (std::size_t buffer_values = 2; buffer_values <= 9; ++buffer_values)
+        {
+            CAPTURE(buffer_values);
+            CHECK(values_of(from, plan, buffer_values, kept) == chunks);
+        }
+        return chunks;
+    };
+
+    // A chunk as its first value, the number of its values, and the bytes
+    // of their lexical forms.
+    const auto shape = [](const ValueStore::SectionPlan::Chunk& chunk)
+    { return std::tuple<std::uint64_t, std::size_t, std::uint64_t>(chunk.first, chunk.values, chunk.text_bytes); };
+    using Shape = std::tuple<std::uint64_t, std::size_t, std::uint64_t>;
+
+    SUBCASE("a chunk for each datatype, in the order in which the store met the datatypes")
+    {
+        const ValueStore::SectionPlan plan = store.plan_section(100, 100, all);
+        REQUIRE(plan.chunks.size() == 2);
+        CHECK(store.datatype_at(plan.chunks[0].datatype) == a);
+        CHECK(shape(plan.chunks[0]) == Shape(0, 5, 10));
+        CHECK(store.datatype_at(plan.chunks[1].datatype) == b);
+        CHECK(shape(plan.chunks[1]) == Shape(1, 2, 3));
+        CHECK(read(store, plan, all) == Chunks{{0, 2, 3, 5, 6}, {1, 4}});
+    }
+
+    SUBCASE("a chunk holds no more values than its bound")
+    {
+        // The chunks of a datatype follow one another, also where a chunk
+        // of the other datatype begins at a lower sequence number.
+        const ValueStore::SectionPlan plan = store.plan_section(2, 100, all);
+        REQUIRE(plan.chunks.size() == 4);
+        CHECK(shape(plan.chunks[0]) == Shape(0, 2, 5));
+        CHECK(shape(plan.chunks[1]) == Shape(3, 2, 4));
+        CHECK(shape(plan.chunks[2]) == Shape(6, 1, 1));
+        CHECK(store.datatype_at(plan.chunks[2].datatype) == a);
+        CHECK(shape(plan.chunks[3]) == Shape(1, 2, 3));
+        CHECK(store.datatype_at(plan.chunks[3].datatype) == b);
+        CHECK(read(store, plan, all) == Chunks{{0, 2}, {3, 5}, {6}, {1, 4}});
+    }
+
+    SUBCASE("a chunk holds no more bytes of lexical forms than its bound")
+    {
+        // Two and three bytes fill the first chunk to its five, and the
+        // empty form still goes into it; four bytes open the next chunk,
+        // which the last byte fills.
+        const ValueStore::SectionPlan plan = store.plan_section(100, 5, all);
+        REQUIRE(plan.chunks.size() == 3);
+        CHECK(shape(plan.chunks[0]) == Shape(0, 3, 5));
+        CHECK(shape(plan.chunks[1]) == Shape(5, 2, 5));
+        CHECK(shape(plan.chunks[2]) == Shape(1, 2, 3));
+        CHECK(read(store, plan, all) == Chunks{{0, 2, 3}, {5, 6}, {1, 4}});
+    }
+
+    SUBCASE("a value that is gone has no place in the section, and neither has one that the filter drops")
+    {
+        store.erase(id | 2);
+        const std::function<bool(std::uint64_t)> kept = [](const std::uint64_t sequence)
+        { return sequence != 4; };
+        const ValueStore::SectionPlan plan = store.plan_section(100, 100, kept);
+        REQUIRE(plan.chunks.size() == 2);
+        CHECK(shape(plan.chunks[0]) == Shape(0, 4, 7));
+        CHECK(shape(plan.chunks[1]) == Shape(1, 1, 1));
+        CHECK(read(store, plan, kept) == Chunks{{0, 3, 5, 6}, {1}});
+    }
+
+    SUBCASE("a chunk begins at the first value that is kept")
+    {
+        // The first value of each datatype is gone or dropped, so each
+        // chunk begins behind it.
+        store.erase(id | 0);
+        const std::function<bool(std::uint64_t)> kept = [](const std::uint64_t sequence)
+        { return sequence != 1; };
+        const ValueStore::SectionPlan plan = store.plan_section(2, 100, kept);
+        REQUIRE(plan.chunks.size() == 3);
+        CHECK(shape(plan.chunks[0]) == Shape(2, 2, 3));
+        CHECK(shape(plan.chunks[1]) == Shape(5, 2, 5));
+        CHECK(shape(plan.chunks[2]) == Shape(4, 1, 2));
+        CHECK(read(store, plan, kept) == Chunks{{2, 3}, {5, 6}, {4}});
+    }
+
+    SUBCASE("a datatype without a value gets no chunk")
+    {
+        store.erase(id | 1);
+        store.erase(id | 4);
+        const ValueStore::SectionPlan plan = store.plan_section(100, 100, all);
+        REQUIRE(plan.chunks.size() == 1);
+        CHECK(store.datatype_at(plan.chunks[0].datatype) == a);
+        CHECK(shape(plan.chunks[0]) == Shape(0, 5, 10));
+        CHECK(read(store, plan, all) == Chunks{{0, 2, 3, 5, 6}});
+    }
+
+    SUBCASE("an empty store has an empty section")
+    {
+        const ValueStore              empty;
+        const ValueStore::SectionPlan plan = empty.plan_section(100, 100, all);
+        CHECK(plan.chunks.empty());
+        CHECK(read(empty, plan, all).empty());
+    }
+
+    SUBCASE("the chunks of many datatypes share a walk and each gets its own values")
+    {
+        // Five datatypes in turn, with values that are gone and values that
+        // the filter drops among them, in chunks of up to three values:
+        // a datatype has several chunks, and a buffer holds the chunks of
+        // several datatypes, a part of the chunks of one, or a single
+        // chunk. Each chunk is held against the values that a walk for the
+        // datatype alone finds.
+        ValueStore many;
+        for (int i = 0; i < 57; ++i)
+            many.add(std::to_string(i), "http://example.org/datatype/" + std::to_string(i % 5), "");
+        for (const int gone : {0, 6, 7, 30, 56})
+            many.erase(id | static_cast<Node>(gone));
+        const std::function<bool(std::uint64_t)> kept = [](const std::uint64_t sequence)
+        { return sequence % 11 != 3; };
+
+        const ValueStore::SectionPlan plan = many.plan_section(3, 100, kept);
+        Chunks                        expected;
+        for (int datatype = 0; datatype < 5; ++datatype)
+        {
+            Sequences of_datatype;
+            for (std::uint64_t sequence = 0; sequence < 57; ++sequence)
+                if (sequence % 5 == static_cast<std::uint64_t>(datatype) && many.holds(id | sequence) && kept(sequence)) of_datatype.push_back(sequence);
+            for (std::size_t at = 0; at < of_datatype.size(); at += 3)
+                expected.emplace_back(of_datatype.begin() + static_cast<std::ptrdiff_t>(at), of_datatype.begin() + static_cast<std::ptrdiff_t>((std::min)(at + 3, of_datatype.size())));
+        }
+        REQUIRE(plan.chunks.size() == expected.size());
+        CHECK(plan.chunks.size() > 15);
+        for (std::size_t chunk = 0; chunk < expected.size(); ++chunk)
+        {
+            CAPTURE(chunk);
+            CHECK(plan.chunks[chunk].first == expected[chunk].front());
+            CHECK(plan.chunks[chunk].values == expected[chunk].size());
+        }
+        CHECK(read(many, plan, kept) == expected);
+    }
 }
 
 // The store names a tag by an index only for a language-tagged string. A tag

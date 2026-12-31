@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include "capi/zelph_c.h"
 
+#include "directory_rewrite.hpp"
 #include "test_helpers.hpp"
 
 #include <algorithm>
@@ -586,32 +587,193 @@ TEST_CASE("capi: zelph_literal finds or creates a value node, and zelph_literal_
     }
 }
 
-// A file does not yet contain a value store, so a host that saved a network
-// with value nodes would get a file in which the statements name nodes
-// without their associated texts. This is communicated through the status and
-// the message, and no file is written.
-TEST_CASE("capi: zelph_save refuses a network that holds a value node")
+// A file holds the value store, so a host that saves a network with value
+// nodes and loads the file gets each literal back under the node it had: the
+// statements of the file name a value node by its id. The lexical form
+// travels as bytes with their number, through the file as through
+// zelph_literal, and keeps a zero byte.
+TEST_CASE("capi: zelph_save writes the value nodes, and zelph_load reads them back")
 {
     const fs::path path = fs::temp_directory_path() / "zelph_test_capi_value_node.bin";
     fs::remove(path);
 
-    Engine engine;
-    engine.member_of("i1", "In");
-    REQUIRE(zelph_save(engine, path.string().c_str()) == ZELPH_OK);
+    const char* const xsd_string  = "http://www.w3.org/2001/XMLSchema#string";
+    const char* const lang_string = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+    const char        with_zero[] = {'a', '\0', 'b'};
+
+    zelph_node plain = 0, tagged = 0, holder = 0, holds = 0;
+    {
+        Engine engine;
+        REQUIRE(zelph_literal(engine, with_zero, sizeof(with_zero), xsd_string, nullptr, &plain) == ZELPH_OK);
+        REQUIRE(zelph_literal(engine, "Berlin", 6, lang_string, "de", &tagged) == ZELPH_OK);
+        holder          = engine.node("holder");
+        holds           = engine.node("holds");
+        zelph_node fact = 0;
+        REQUIRE(zelph_fact(engine, holder, holds, &plain, 1, &fact) == ZELPH_OK);
+        REQUIRE(zelph_save(engine, path.string().c_str()) == ZELPH_OK);
+    }
     REQUIRE(fs::exists(path));
-    const auto written = fs::file_size(path);
 
-    zelph_node value = 0;
-    REQUIRE(zelph_literal(engine, "v", 1, "http://www.w3.org/2001/XMLSchema#string", nullptr, &value) == ZELPH_OK);
-
-    CHECK(zelph_save(engine, path.string().c_str()) == ZELPH_RUNTIME_ERROR);
-    const std::string message = zelph_last_error();
-    CHECK(message.find("Refused to save to '" + path.string() + "': the network holds 1 value node (literals)") != std::string::npos);
-    CHECK(message.find("does not store the lexical forms, datatypes and language tags of value nodes yet") != std::string::npos);
-
-    // The file from the earlier save remains unchanged.
-    CHECK(fs::file_size(path) == written);
+    Engine engine;
+    REQUIRE(zelph_load(engine, path.string().c_str()) == ZELPH_OK);
     fs::remove(path);
+
+    char*  lexical  = nullptr;
+    size_t length   = 0;
+    char*  datatype = nullptr;
+    char*  lang     = nullptr;
+    REQUIRE(zelph_literal_parts(engine, plain, &lexical, &length, &datatype, &lang) == ZELPH_OK);
+    REQUIRE(lexical != nullptr);
+    CHECK(length == sizeof(with_zero));
+    CHECK(std::string(lexical, length) == std::string(with_zero, sizeof(with_zero)));
+    CHECK(std::string(datatype) == xsd_string);
+    CHECK(lang == nullptr);
+    zelph_string_free(lexical);
+    zelph_string_free(datatype);
+
+    REQUIRE(zelph_literal_parts(engine, tagged, &lexical, &length, &datatype, &lang) == ZELPH_OK);
+    REQUIRE(lexical != nullptr);
+    CHECK(std::string(lexical, length) == "Berlin");
+    CHECK(std::string(datatype) == lang_string);
+    REQUIRE(lang != nullptr);
+    CHECK(std::string(lang) == "de");
+    zelph_string_free(lexical);
+    zelph_string_free(datatype);
+    zelph_string_free(lang);
+
+    // The content finds the node again, and the statement still holds it.
+    zelph_node found = 0;
+    REQUIRE(zelph_literal(engine, with_zero, sizeof(with_zero), xsd_string, nullptr, &found) == ZELPH_OK);
+    CHECK(found == plain);
+    zelph_node target = 0;
+    size_t     count  = 1;
+    REQUIRE(zelph_targets(engine, holder, holds, &target, &count) == ZELPH_OK);
+    REQUIRE(count == 1);
+    CHECK(target == plain);
+}
+
+namespace
+{
+    // A saved network with three value nodes, "plain" and "other" of
+    // xsd:string and "Berlin"@de, each held by a statement, rewritten into a
+    // file that a load leaves without the text of one of them.
+    struct TextlessFile
+    {
+        fs::path   path;
+        zelph_node plain    = 0;
+        zelph_node textless = 0;
+        bool       loads    = true;
+    };
+
+    constexpr const char* textless_xsd_string = "http://www.w3.org/2001/XMLSchema#string";
+
+    // With `refused`, the file holds a tag in uppercase in its last chunk,
+    // which a load refuses once it has read the chunk of xsd:string: the node
+    // of "Berlin"@de is left without its text. Without it, the chunk of
+    // xsd:string holds "plain" alone, and the file loads whole, with the node
+    // of "other" in its adjacency and no value for it.
+    TextlessFile write_textless_file(const std::string& name, const bool refused)
+    {
+        const fs::path saved = fs::temp_directory_path() / ("zelph_test_capi_" + name + "_saved.bin");
+        TextlessFile   file;
+        file.path  = fs::temp_directory_path() / ("zelph_test_capi_" + name + ".bin");
+        file.loads = !refused;
+        fs::remove(saved);
+        fs::remove(file.path);
+
+        zelph_node other = 0, tagged = 0;
+        {
+            Engine engine;
+            REQUIRE(zelph_literal(engine, "plain", 5, textless_xsd_string, nullptr, &file.plain) == ZELPH_OK);
+            REQUIRE(zelph_literal(engine, "other", 5, textless_xsd_string, nullptr, &other) == ZELPH_OK);
+            REQUIRE(zelph_literal(engine, "Berlin", 6, "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString", "de", &tagged) == ZELPH_OK);
+            const zelph_node holder = engine.node("holder");
+            const zelph_node holds  = engine.node("holds");
+            zelph_node       fact   = 0;
+            for (const zelph_node value : {file.plain, other, tagged})
+                REQUIRE(zelph_fact(engine, holder, holds, &value, 1, &fact) == ZELPH_OK);
+            REQUIRE(zelph_save(engine, saved.string().c_str()) == ZELPH_OK);
+        }
+        file.textless = refused ? tagged : other;
+
+        const zelph_node plain = file.plain;
+        zelph::test::rewrite_values(saved, file.path, [refused, plain](zelph::network::ValueChunk::Builder chunk)
+                                    {
+            if (refused)
+            {
+                if (chunk.getChunkIndex() == 1) chunk.getTags().set(0, "DE");
+                return;
+            }
+            if (chunk.getChunkIndex() != 0) return;
+            const std::string text = "plain";
+            chunk.initNodes(1).set(0, plain);
+            chunk.initEnds(1).set(0, static_cast<std::uint32_t>(text.size()));
+            chunk.setText(kj::arrayPtr(reinterpret_cast<const kj::byte*>(text.data()), text.size())); });
+        fs::remove(saved);
+        return file;
+    }
+}
+
+// A host loads whole files, and a load may still leave it a graph that does
+// not know every literal of its file: a file that holds a value node in its
+// adjacency and no value for it, and a load that is refused after it has
+// discarded the graph before it. In such a graph zelph_literal finds a
+// literal whose text is there and refuses to create a node, since the new
+// node could be a second one for a literal of the file; zelph_literal_parts
+// answers for a value node without its text as for a node that is none; and
+// zelph_save refuses to write that node, before it touches the target.
+TEST_CASE("capi: a graph that lacks the text of a value node creates no value node and is not saved")
+{
+    const fs::path target = fs::temp_directory_path() / "zelph_test_capi_textless_target.bin";
+    fs::remove(target);
+
+    TextlessFile file;
+    std::string  no_creation;
+    std::string  no_save;
+    SUBCASE("a file without the value of a value node")
+    {
+        file        = write_textless_file("textless", false);
+        no_creation = "Refused to create a value node: the network holds 1 value node without its text (the file that the network was loaded from holds no value for it)";
+        no_save     = "the save would write 1 value node without its text, since the file that the network was loaded from holds no value for it";
+    }
+    SUBCASE("a load that is refused in the value section")
+    {
+        file        = write_textless_file("refused", true);
+        no_creation = "Refused to create a value node: the last load was refused after it had discarded the network of the session";
+        no_save     = "the save would write 1 value node without its text, since the last load was refused after it had discarded the network of the session";
+    }
+
+    Engine engine;
+    CHECK(zelph_load(engine, file.path.string().c_str()) == (file.loads ? ZELPH_OK : ZELPH_RUNTIME_ERROR));
+    fs::remove(file.path);
+
+    // A literal whose text the graph holds is found.
+    zelph_node found = 0;
+    REQUIRE(zelph_literal(engine, "plain", 5, textless_xsd_string, nullptr, &found) == ZELPH_OK);
+    CHECK(found == file.plain);
+
+    // No value node is created, and the message says why.
+    zelph_node created = 0;
+    CHECK(zelph_literal(engine, "new", 3, textless_xsd_string, nullptr, &created) == ZELPH_RUNTIME_ERROR);
+    CHECK(std::string(zelph_last_error()).find(no_creation) == 0);
+    CHECK(created == 0);
+
+    // The value node without its text answers as a node that is none.
+    char   set      = 'x';
+    char*  lexical  = &set;
+    size_t length   = 1;
+    char*  datatype = &set;
+    char*  lang     = &set;
+    CHECK(zelph_literal_parts(engine, file.textless, &lexical, &length, &datatype, &lang) == ZELPH_OK);
+    CHECK(lexical == nullptr);
+    CHECK(length == 0);
+    CHECK(datatype == nullptr);
+    CHECK(lang == nullptr);
+
+    // The save is refused before the target is touched.
+    CHECK(zelph_save(engine, target.string().c_str()) == ZELPH_RUNTIME_ERROR);
+    CHECK(std::string(zelph_last_error()).find(no_save) != std::string::npos);
+    CHECK_FALSE(fs::exists(target));
 }
 
 // A caller traversing a graph must distinguish the nodes it encounters
@@ -2715,6 +2877,38 @@ TEST_CASE("capi: on another thread a value node is found only when the graph hol
         return status; });
     CHECK(read.status == ZELPH_OK);
     CHECK(lexical == "known");
+}
+
+// In a graph that creates no value node, the engine's thread refuses a
+// literal without a node as well, and the graph may hold the node without
+// its text. On another thread, where zelph_literal only looks a node up, the
+// refusal is therefore that of the engine's thread: "the graph does not hold
+// the value node, and creating one is main thread only" would deny a node
+// that may be there, and name a thread that refuses the same literal.
+TEST_CASE("capi: on another thread a graph that creates no value node refuses a literal in the words of the engine's thread")
+{
+    const TextlessFile file = write_textless_file("textless_thread", false);
+    Engine             engine;
+    REQUIRE(zelph_load(engine, file.path.string().c_str()) == ZELPH_OK);
+    fs::remove(file.path);
+
+    zelph_node created = 0;
+    CHECK(zelph_literal(engine, "new", 3, textless_xsd_string, nullptr, &created) == ZELPH_RUNTIME_ERROR);
+    const std::string on_engine_thread = zelph_last_error();
+    CHECK(on_engine_thread.find("Refused to create a value node: the network holds 1 value node without its text") == 0);
+
+    const OffThread refused = off_thread([&]
+                                         { return zelph_literal(engine, "new", 3, textless_xsd_string, nullptr, &created); });
+    CHECK(refused.status == ZELPH_RUNTIME_ERROR);
+    CHECK(refused.message == on_engine_thread);
+    CHECK(created == 0);
+
+    // A literal whose text the graph holds is found there as before.
+    zelph_node      found  = 0;
+    const OffThread lookup = off_thread([&]
+                                        { return zelph_literal(engine, "plain", 5, textless_xsd_string, nullptr, &found); });
+    CHECK(lookup.status == ZELPH_OK);
+    CHECK(found == file.plain);
 }
 
 // A host maps an IRI of Wikidata onto the item that a network built from the

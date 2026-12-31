@@ -3264,6 +3264,52 @@ TEST_CASE("zelph/literal: a Janet thread looks a value node up, and creating one
         CHECK(node_count(collector, interactive) == before); });
 }
 
+// In a view that lacks chunks of the value section, the main thread creates
+// no value node either, and the view may hold the node of the literal asked
+// for without its text. A Janet thread that only looks the literal up
+// therefore refuses it in the words of the main thread, which name the chunks
+// that the load read: "the graph does not hold the value node, and creating
+// one is main thread only" would deny a node that may be there and name a
+// thread that refuses the same literal. A literal whose text the view holds
+// is found on the thread as on the main thread.
+TEST_CASE("zelph/literal: on a Janet thread, a view that lacks value chunks refuses a literal in the words of the main thread")
+{
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "zelph_script_run_literal_view.bin";
+    std::filesystem::remove(file);
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process(R"js(%(def known (zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string")))js");
+        interactive.process(R"js(%(def number (zelph/literal "7" "http://www.w3.org/2001/XMLSchema#integer")))js");
+        interactive.process("x p ,known");
+        interactive.process("x q ,number");
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    // The second chunk holds the values of xsd:integer.
+    interactive.process(".load-partial \"" + file.string() + "\" values=1");
+    std::filesystem::remove(file);
+
+    const std::string refusal = "Refused to create a value node: the network was loaded with 1 of the 2 chunks of the value section of its file, so the graph does not know every "
+                                "literal that has a node in that file, and the new node could be a second node for its literal. Load the file with every chunk of its value "
+                                "section to create value nodes.";
+
+    // The view holds the node of this literal, without its text.
+    collector.clear();
+    interactive.process(on_janet_thread(R"js((zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string"))js"));
+    CHECK(any_output_contains(collector, "refused: " + refusal));
+    CHECK_FALSE(any_output_contains(collector, "main thread only"));
+
+    // The main thread says the same.
+    CHECK_THROWS_WITH(interactive.process(R"js(%(zelph/literal "known" "http://www.w3.org/2001/XMLSchema#string"))js"), doctest::Contains(refusal));
+
+    collector.clear();
+    interactive.process(on_janet_thread(R"js(((zelph/literal-parts (zelph/literal "7" "http://www.w3.org/2001/XMLSchema#integer")) :lexical))js"));
+    CHECK(any_output_contains(collector, "returned: 7"));
+}
+
 // Creating the node for an IRI writes the graph, just as creating the node
 // for a name does, and registering a row in the namespace table or
 // declaring a prefix changes the engine. On a Janet thread, zelph/iri

@@ -824,7 +824,12 @@ namespace zelph
     // The lexical form is taken with the length Janet holds it in, so a
     // zero byte within it is treated as a character of the form just like
     // any other. On a thread other than the main thread the node is merely
-    // looked up, just as zelph/resolve does when processing a name.
+    // looked up, just as zelph/resolve does when processing a name. Where
+    // the graph creates no value node at all (Zelph::value_node_refusal),
+    // the main thread would refuse the literal as well, and the refusal
+    // says so on every thread: the graph may hold the node without its
+    // text, and "main thread only" would send the caller to a thread that
+    // answers the same.
     Janet ScriptEngine::Impl::janet_cfun_zelph_literal(int32_t argc, Janet* argv)
     {
         janet_arity(argc, 2, 3);
@@ -843,7 +848,11 @@ namespace zelph
         else
         {
             n = s_instance->_n->find_literal(lexical, datatype, lang);
-            if (n == 0) throw std::runtime_error("zelph/literal: the graph does not hold the value node " + string::literal_reference(lexical, datatype, lang) + ", and creating one is main thread only.");
+            if (n == 0)
+            {
+                if (const std::string refusal = s_instance->_n->value_node_refusal(); !refusal.empty()) throw std::runtime_error(refusal);
+                throw std::runtime_error("zelph/literal: the graph does not hold the value node " + string::literal_reference(lexical, datatype, lang) + ", and creating one is main thread only.");
+            }
         }
 
         Janet res = zelph_wrap_node(n);

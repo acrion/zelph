@@ -152,6 +152,7 @@ namespace zelph::io
         std::uint32_t name_of_node = 0;
         std::uint32_t node_of_name = 0;
         std::uint32_t annotations  = 0;
+        std::uint32_t values       = 0;
     };
     DeclaredChunks declared_chunks(const network::ZelphImpl::Reader& header);
 
@@ -186,12 +187,12 @@ namespace zelph::io
     // does: its chunks follow the directory consecutively, with no gap or
     // overlap, and terminate precisely at the file's end, each section the
     // header declares contains exactly as many chunks, and no chunk of the
-    // left or right section holds more entries than a chunk can hold or
-    // than its bytes allow.
+    // left, the right, or the value section holds more entries than a chunk
+    // can hold or than its bytes allow.
     std::vector<std::string> directory_deviations(const ChunkDirectory& directory, const DeclaredChunks& declared, std::uint64_t file_size);
 
     // How a message names a section, which occurs through the selector's name
-    // in .load-partial for the four sections that possess one, and through the
+    // in .load-partial for the five sections that possess one, and through the
     // term "annotation" for the annotations, which lack a selector; and how it
     // names chunk `index` of a section: "left chunk 0".
     std::string section_name(std::uint16_t section);

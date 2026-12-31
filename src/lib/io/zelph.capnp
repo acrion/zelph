@@ -95,6 +95,16 @@ struct ZelphImpl {
   # registers. Missing in a file from an older engine, which loads as a
   # network lacking recorded rows.
   namespaceRows @20 :List(RecordedNamespaceRow);
+  # The literal counter: the sequence number that the next value node of
+  # the network takes (ValueStore::counter). Each id of the class of value
+  # nodes in the file lies below it, and a loaded network continues
+  # numbering from it, so that no sequence number is given out twice. 0 in
+  # a file of a network that never held a value node, and in every file
+  # from an older engine, which loads as a network without literals.
+  literalCounter @21 :UInt64;
+  # The number of ValueChunk messages that come after the annotation
+  # chunks. 0 in every file produced by an older engine.
+  valueChunkCount @22 :UInt32;
 }
 
 struct RecordedNamespaceRow {
@@ -146,6 +156,7 @@ enum FileSection {
   nameOfNode @2;
   nodeOfName @3;
   annotations @4;
+  values @5;
 }
 
 struct DirectoryChunk {
@@ -153,8 +164,8 @@ struct DirectoryChunk {
   offset @0 :UInt64;
   # The number of bytes contained in that message.
   length @1 :UInt64;
-  # Pairs of the chunk, or its entries within the annotation
-  # section.
+  # Pairs of the chunk, its entries within the annotation section, or
+  # its value nodes within the value section.
   entries @2 :UInt64;
 }
 
@@ -191,4 +202,31 @@ struct AnnotationEntry {
 struct AnnotationChunk {
   chunkIndex @0 : UInt32;
   entries @1 : List(AnnotationEntry);
+}
+
+# The texts of value nodes, the nodes of RDF literals, as the value store
+# holds them (ValueStore): the values of a single datatype, at most
+# serialization::chunk_entries of them and at most
+# serialization::value_chunk_text_bytes bytes of lexical forms. The
+# statements over a value node are stored with all statements, in the
+# adjacency sections.
+struct ValueChunk {
+  chunkIndex @0 : UInt32;
+  # The IRI of the datatype of every value of the chunk.
+  datatype @1 : Text;
+  # The language tags that occur in the chunk, each once and in lowercase.
+  # Empty unless the datatype is rdf:langString.
+  tags @2 : List(Text);
+  # The ids of the value nodes, in ascending order.
+  nodes @3 : List(UInt64);
+  # For each node the position of its tag in `tags`. Empty unless the
+  # datatype is rdf:langString.
+  tagIndex @4 : List(UInt32);
+  # For each node the byte of `text` at which its lexical form ends; it
+  # begins where the lexical form of the node before it ends, and the first
+  # one at byte 0.
+  ends @5 : List(UInt32);
+  # The lexical forms as bytes, one after the other. No byte ends a lexical
+  # form, so one may hold U+0000.
+  text @6 : Data;
 }

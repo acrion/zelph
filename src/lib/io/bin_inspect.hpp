@@ -47,6 +47,7 @@ namespace zelph::io
         uint32_t name_of_node_count  = 0;
         uint32_t node_of_name_count  = 0;
         uint32_t annotation_count    = 0; // zero in every file that lacks node annotations
+        uint32_t value_count         = 0; // zero in every file that holds no value node
         uint64_t file_size_bytes     = 0;
         uint64_t header_length_bytes = 0;
 
@@ -71,6 +72,7 @@ namespace zelph::io
         uint64_t    entries     = 0; // compared to the chunk directory, not written
         std::string which;
         std::string lang;
+        std::string datatype; // a chunk of the value section: the datatype of its values
     };
 
     struct BinIndexData
@@ -83,6 +85,7 @@ namespace zelph::io
         std::vector<BinChunkRef> name_of_node_chunks;
         std::vector<BinChunkRef> node_of_name_chunks;
         std::vector<BinChunkRef> annotation_chunks;
+        std::vector<BinChunkRef> value_chunks;
     };
 
     /// The header and the chunk directory behind it, which is what makes this

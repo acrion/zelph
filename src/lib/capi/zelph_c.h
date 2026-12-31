@@ -316,10 +316,18 @@ extern "C"
        zelph_iri would give no node (an IRI under `https://zelph.org/ns#` that
        names nothing of the engine's vocabulary), a tag that is malformed, a
        tag given with a different datatype than the one specified above, and
-       that datatype lacking a tag. A value node carries no name and is refused
-       as the predicate of a statement. On a thread distinct from the engine's,
-       the node is only looked up, and a literal lacking a node is rejected
-       there, just as zelph_resolve refuses a name. */
+       that datatype lacking a tag. Rejected as well are a lexical form of more
+       than 256 MiB, which no chunk of the value section of a file holds, and
+       the creation of a node in a graph that does not know every literal of
+       the file it was loaded from: after a load that left chunks of the value
+       section out, after a load that was refused once it had discarded the
+       graph before it, and while the graph holds a value node without its
+       text. A literal whose node such a graph holds with its text is found
+       there all the same. A value node carries no name and is refused as the
+       predicate of a statement. On a thread distinct from the engine's, the
+       node is only looked up, and a literal lacking a node is rejected there,
+       just as zelph_resolve refuses a name; in a graph that creates no value
+       node, that rejection is the one of the engine's thread. */
     ZELPH_EXPORT int32_t zelph_literal(zelph_engine* engine,
                                        const char*   lexical,
                                        size_t        lexical_length,
@@ -334,7 +342,8 @@ extern "C"
        additional zero byte comes after it, so a form that holds none is a C
        string as well. For a node that is not a value node, all three results
        are null and the length is 0, which constitutes a valid answer and not
-       an error. It reads the graph, thus it is permitted on every thread. Free
+       an error; a value node that a load left without its text answers the
+       same. It reads the graph, thus it is permitted on every thread. Free
        each of the three results using zelph_string_free. */
     ZELPH_EXPORT int32_t zelph_literal_parts(zelph_engine* engine,
                                              zelph_node    node,
@@ -465,9 +474,11 @@ extern "C"
 
     /* Save the graph, exactly as the .save command does. The path must end
        in .bin. A => fact written by zelph_fact undergoes verification first,
-       as before a run (see zelph_fact). A network that holds a value node
-       (zelph_literal) is refused with ZELPH_RUNTIME_ERROR, and nothing is
-       written: a file does not yet store the texts of value nodes. */
+       as before a run (see zelph_fact). The value nodes (zelph_literal) are
+       saved with their lexical forms, datatypes and tags, and a load of the
+       file gives each the id it had. A graph that holds a value node without
+       its text, or a statement that names one, is not saved: the call fails
+       before it touches a file at `path`. */
     ZELPH_EXPORT int32_t zelph_save(zelph_engine* engine, const char* path);
 
     /* ------------------------------------------------------------ reasoning */

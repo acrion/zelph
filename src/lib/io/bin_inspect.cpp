@@ -133,6 +133,7 @@ namespace zelph::io
                 stats.name_of_node_count = impl.getNameOfNodeChunkCount();
                 stats.node_of_name_count = impl.getNodeOfNameChunkCount();
                 stats.annotation_count   = impl.getAnnotationChunkCount();
+                stats.value_count        = impl.getValueChunkCount();
                 stats.has_directory      = impl.getChunkDirectory();
                 declared_counts          = declared_chunks(impl);
             }
@@ -147,7 +148,8 @@ namespace zelph::io
                                     + stats.right_chunk_count
                                     + stats.name_of_node_count
                                     + stats.node_of_name_count
-                                    + stats.annotation_count;
+                                    + stats.annotation_count
+                                    + stats.value_count;
             if (stats.header_length_bytes + declared * kMinimumChunkBytes > stats.file_size_bytes)
             {
                 // No fclose here: the catch(...) below owns the handle.
@@ -227,6 +229,7 @@ namespace zelph::io
                 data.stats.name_of_node_count     = impl.getNameOfNodeChunkCount();
                 data.stats.node_of_name_count     = impl.getNodeOfNameChunkCount();
                 data.stats.annotation_count       = impl.getAnnotationChunkCount();
+                data.stats.value_count            = impl.getValueChunkCount();
                 data.stats.has_directory          = impl.getChunkDirectory();
                 declared                          = declared_chunks(impl);
             }
@@ -333,6 +336,23 @@ namespace zelph::io
                 data.annotation_chunks.push_back(std::move(ref));
             }
 
+            data.value_chunks.reserve(data.stats.value_count);
+            for (uint32_t i = 0; i < data.stats.value_count; ++i)
+            {
+                uint64_t    before = counting_input.bytes_read();
+                BinChunkRef ref;
+                ref.offset = before;
+                {
+                    ::capnp::PackedMessageReader chunk_message(counting_input, options);
+                    const auto                   chunk = chunk_message.getRoot<zelph::network::ValueChunk>();
+                    ref.chunk_index                    = chunk.getChunkIndex();
+                    ref.datatype                       = chunk.getDatatype().cStr();
+                    ref.entries                        = chunk.getNodes().size();
+                }
+                ref.length = counting_input.bytes_read() - before;
+                data.value_chunks.push_back(std::move(ref));
+            }
+
             // Each chunk where the directory places it, as long as it says,
             // and with as many entries: a load relies on the directory for
             // its reserves, and this walk is what can tell.
@@ -369,6 +389,7 @@ namespace zelph::io
                 compare(zelph::network::FileSection::NAME_OF_NODE, data.name_of_node_chunks);
                 compare(zelph::network::FileSection::NODE_OF_NAME, data.node_of_name_chunks);
                 compare(zelph::network::FileSection::ANNOTATIONS, data.annotation_chunks);
+                compare(zelph::network::FileSection::VALUES, data.value_chunks);
                 if (!deviations.empty())
                 {
                     throw std::runtime_error("Command " + command + ": the chunk directory of '" + filename
@@ -465,6 +486,10 @@ namespace zelph::io
                 {
                     out << ",\"lang\":\"" << escape_json_string(ref.lang) << "\"";
                 }
+                if (!ref.datatype.empty())
+                {
+                    out << ",\"datatype\":\"" << escape_json_string(ref.datatype) << "\"";
+                }
                 out << "}";
                 if (i + 1 < refs.size())
                 {
@@ -492,6 +517,11 @@ namespace zelph::io
         {
             out << ",\n";
             write_chunk_array("annotations", data.annotation_chunks);
+        }
+        if (!data.value_chunks.empty())
+        {
+            out << ",\n";
+            write_chunk_array("values", data.value_chunks);
         }
         out << "\n}\n";
     }

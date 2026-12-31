@@ -25,6 +25,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <doctest/doctest.h>
 
+#include "network/reasoning.hpp"
 #include "test_helpers.hpp"
 
 #include <cstdint>
@@ -613,6 +614,92 @@ TEST_CASE("predicate index: removing a fact of another predicate keeps it" * doc
     }
     CHECK(closure_counts(interactive, collector, kFacts));
     CHECK(index_builds(collector) == 1);
+
+    fs::remove_all(f.root);
+}
+
+// A sidecar is read for the file whose graph it was built from, which the
+// loaded graph is held to by five numbers of the sidecar's header. A value
+// node takes no id from the node counter and has no entry in the node map,
+// so three of them, the nodes of the map, the node counter and the variable
+// counter, stay as they are when a saved network gets a fact over a new
+// literal in the place of another fact: the sidecar of the file before it
+// answered the closure of the new file, with the literal that the new file
+// no longer holds. The literal counter and the number of value nodes are the
+// other two, so a value node that is new, or one that is gone, rebuilds the
+// index as a new named node does.
+TEST_CASE("predicate index: a network saved again with other value nodes rebuilds the index and does not read the sidecar" * doctest::test_suite("slow"))
+{
+    const Fixture     f           = fixture_copy("zelph_pidx_value_nodes");
+    const std::string xsd_integer = "http://www.w3.org/2001/XMLSchema#integer";
+    const std::string define_a    = "%(def a (zelph/literal \"100\" \"" + xsd_integer + "\"))";
+    const std::string save        = ".save \"" + f.bin.string() + "\"";
+
+    // The network with a fact over a literal, hub p "100", and its sidecar.
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process(".load \"" + f.bin.string() + "\"");
+        interactive.process(define_a);
+        interactive.process("hub p ,a");
+        interactive.process(save);
+    }
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        load_and_close(f, interactive);
+        REQUIRE(any_event_contains(collector, "Saved adjacency index"));
+        collector.clear();
+        interactive.process("hub p⁺ O");
+        CHECK(answers_contain(collector, "hub p⁺ \"100\"^^xsd:integer"));
+    }
+    REQUIRE(!sidecar_of(f).empty());
+
+    std::string answer;
+    SUBCASE("a fact over a new literal in the place of the fact")
+    {
+        // The fact node that goes and the one that comes leave the node map
+        // with the number of entries it had. The literal that lost its fact
+        // is removed by .cleanup, so the network holds one value node as
+        // before, and the literal counter alone is one further.
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process(".load \"" + f.bin.string() + "\"");
+        interactive.process(define_a);
+        interactive.process(".prune-facts hub p ,a");
+        interactive.process(".cleanup");
+        REQUIRE(interactive.graph()->literal_count() == 0);
+        interactive.process("%(def b (zelph/literal \"200\" \"" + xsd_integer + "\"))");
+        interactive.process("hub p ,b");
+        REQUIRE(interactive.graph()->literal_count() == 1);
+        interactive.process(save);
+        answer = "hub p⁺ \"200\"^^xsd:integer";
+    }
+    SUBCASE("a fact between named nodes in the place of a fact over a literal that is removed")
+    {
+        // The literal counter stays, and the network holds a value node
+        // less: .remove takes the value node along with its fact.
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        interactive.process(".load \"" + f.bin.string() + "\"");
+        const zelph::network::Node a = interactive.graph()->find_literal("100", xsd_integer);
+        REQUIRE(a != 0);
+        interactive.process(".remove " + std::to_string(a));
+        REQUIRE(interactive.graph()->literal_count() == 0);
+        interactive.process("hub p e0");
+        interactive.process(save);
+        answer = "hub p⁺ e0";
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    load_and_close(f, interactive);
+    CHECK_FALSE(any_event_contains(collector, "Loaded adjacency index"));
+    CHECK(any_event_contains(collector, "Building adjacency index"));
+    collector.clear();
+    interactive.process("hub p⁺ O");
+    CHECK(answers_contain(collector, answer));
+    CHECK_FALSE(answers_contain(collector, "hub p⁺ \"100\"^^xsd:integer"));
 
     fs::remove_all(f.root);
 }

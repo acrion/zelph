@@ -254,6 +254,59 @@ namespace zelph::test
         out.write(reinterpret_cast<const char*>(rest.begin()), static_cast<std::streamsize>(rest.size()));
     }
 
+    // Writes the network from `from` to `to` as write_without_directory does,
+    // with each chunk of its value section passed through `change`: what a
+    // damaged chunk holds, or one from a writer other than the engine. A
+    // packed chunk changes its length with its content, which a file holds
+    // only without a directory. The sections ahead of the value section remain
+    // as they were, and so does the header unless `header_change` rewrites it.
+    inline void rewrite_values(const std::filesystem::path&                                    from,
+                               const std::filesystem::path&                                    to,
+                               const std::function<void(zelph::network::ValueChunk::Builder)>& change,
+                               const std::function<void(zelph::network::ZelphImpl::Builder)>&  header_change = {})
+    {
+        const std::filesystem::path flat = to.string() + ".without-directory";
+        write_without_directory(from, flat, false, header_change);
+
+        std::vector<kj::byte> bytes;
+        {
+            std::ifstream in(flat, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        std::filesystem::remove(flat);
+
+        kj::ArrayInputStream input(kj::arrayPtr(bytes.data(), bytes.size()));
+        std::uint32_t        ahead  = 0;
+        std::uint32_t        values = 0;
+        {
+            ::capnp::PackedMessageReader read(input);
+            const auto                   impl = read.getRoot<zelph::network::ZelphImpl>();
+            ahead                             = impl.getLeftChunkCount() + impl.getRightChunkCount() + impl.getNameOfNodeChunkCount() + impl.getNodeOfNameChunkCount() + impl.getAnnotationChunkCount();
+            values                            = impl.getValueChunkCount();
+        }
+        for (std::uint32_t i = 0; i < ahead; ++i)
+        {
+            ::capnp::PackedMessageReader read(input);
+        }
+        const std::size_t kept = bytes.size() - input.tryGetReadBuffer().size();
+
+        kj::VectorOutputStream written;
+        for (std::uint32_t i = 0; i < values; ++i)
+        {
+            ::capnp::MallocMessageBuilder chunk;
+            {
+                ::capnp::PackedMessageReader read(input);
+                chunk.setRoot(read.getRoot<zelph::network::ValueChunk>());
+            }
+            change(chunk.getRoot<zelph::network::ValueChunk>());
+            ::capnp::writePackedMessage(written, chunk);
+        }
+
+        std::ofstream out(to, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(kept));
+        out.write(reinterpret_cast<const char*>(written.getArray().begin()), static_cast<std::streamsize>(written.getArray().size()));
+    }
+
     // The number of bytes the packed header of the network in `file` occupies:
     // the position where its chunk directory or its first chunk begins.
     inline std::size_t header_bytes(const std::filesystem::path& file)

@@ -173,12 +173,17 @@ namespace zelph
                                                                                                           "The datatype gets no node from this function: its node is the node of its IRI, which a statement, a rule or zelph/iri brings. "
                                                                                                           "Errors are a lexical form that is not UTF-8, a datatype that is no absolute IRI or that zelph/iri would refuse (an IRI under https://zelph.org/ns# that names nothing of the engine's vocabulary), "
                                                                                                           "a malformed tag, a tag given with a datatype other than rdf:langString, and rdf:langString without a tag. "
+                                                                                                          "A lexical form of more than 256 MiB is an error as well: no chunk of the value section of a .bin holds one. "
+                                                                                                          "No node is created in a network that does not know every literal of the file it was loaded from: after a load that left chunks of the value section out, "
+                                                                                                          "after a load that was refused once it had discarded the network before it, and while the network holds a value node without its text. "
+                                                                                                          "A literal whose node such a network holds with its text is found there, and any other is an error. "
                                                                                                           "A value node carries no name and is never the predicate of a statement. "
                                                                                                           "On a thread other than the main thread it only looks the node up, and a literal that has no node yet is refused there.");
 
         janet_def(_janet_env, "zelph/literal-parts", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_literal_parts>), "(zelph/literal-parts node)\nThe literal a value node stands for, as a struct: :lexical the lexical form, :datatype the IRI of the datatype as a string, "
                                                                                                                       "and :lang the language tag in lowercase, which a literal without a tag does not have. "
-                                                                                                                      "nil for a node that is no value node. (zelph/literal (p :lexical) (p :datatype) (p :lang)) is the node again. Allowed on every thread.");
+                                                                                                                      "nil for a node that is no value node, and for a value node that a load left without its text. "
+                                                                                                                      "(zelph/literal (p :lexical) (p :datatype) (p :lang)) is the node again. Allowed on every thread.");
 
         janet_def(_janet_env, "zelph/iri", wrap((JanetCFunction)&guarded<&janet_cfun_zelph_iri>), "(zelph/iri iri)\nThe node of an IRI, creating it if needed: what `<iri>` is in a script. "
                                                                                                   "The namespace table decides which node that is: where a row registered with zelph/namespace applies to the IRI, the node of the name the row forms, in the row's language; "

@@ -111,7 +111,10 @@ namespace zelph::network
     // entry of a value node that is gone, or of a sequence number that no
     // node took, holds two absent sides (adjacency_set::absent()) and stays
     // in place until the store is emptied, as its record does
-    // (ValueStore::erase).
+    // (ValueStore::erase). An entry with one absent side is that of a value
+    // node of which a partial load read the other side alone, as in the
+    // node map. A load gives the array an entry up to the highest sequence
+    // number among the value nodes whose adjacency it reads.
     using value_node_array = ankerl::unordered_dense::segmented_vector<node_entry>;
 
     class Network
@@ -358,9 +361,12 @@ namespace zelph::network
                 if (node_entry* const value = value_entry(node))
                 {
                     detach(*value);
+                    if (value->left.is_absent()) --_absent_left;
+                    if (value->right.is_absent()) --_absent_right;
                     value->left  = adjacency_set::absent();
                     value->right = adjacency_set::absent();
                     --_value_nodes_live;
+                    if (_values.holds(node)) --_value_nodes_with_text;
                 }
             }
 
@@ -981,17 +987,31 @@ namespace zelph::network
         //
         // The adjacency of a value node lies in the array at its sequence
         // number (value_node_array) and never in the node map: literal()
-        // is the only function that gives a value node its entry, and
-        // none of the four that add an entry to the map adds one for it.
-        // create_entry, load_left, and load_right take the id they are
-        // given and refuse the class; insert_fact_single_object_trusted
+        // gives a value node that it creates its entry there, a load gives
+        // one to each value node whose adjacency it reads (load_left,
+        // load_right), and none of the four functions that add an entry to
+        // the map adds one for a value node. create_entry takes the id it
+        // is given and refuses the class; insert_fact_single_object_trusted
         // adds the node of the statement alone, whose id is a hash. A
         // lookup of a node probes the map first and tests the id class
         // only when the map holds no entry (entry_of).
         //
-        // A network that has created no value node leaves the store
-        // untouched (_values_awake): a lookup, the count, and the clearing
-        // before a load answer without the lock.
+        // A network that has created no value node and loaded none leaves
+        // the store untouched (_values_awake): a lookup, the count, and the
+        // clearing before a load answer without the lock.
+        //
+        // A load may leave a graph that does not know every literal that
+        // has a node in its file (ValueGap): a `.load-partial` that leaves
+        // out chunks of the value section, a manifest that does not list
+        // them, a load that was refused on the way, a file that holds no
+        // value for a value node of its adjacency. A value node whose
+        // chunk was not read has its adjacency and no text (literal_parts
+        // answers false for it), and the content index does not know the
+        // literals that were not read, so no value node is created in
+        // such a graph (require_known_literals): the literal asked for
+        // might be one of them, and would then have two nodes. For the
+        // same reason no save writes a value node without its text
+        // (textless_reason): its file would load as a whole network.
 
         // The literal's node, or 0 if the graph holds none.
         Node find_literal(const std::string_view lexical, const std::string_view datatype, const std::string_view tag) const
@@ -1006,7 +1026,9 @@ namespace zelph::network
         // in the array of value nodes and is recorded by the active
         // cluster, as every created node is. Throws std::length_error for
         // a literal the value store cannot accommodate
-        // (ValueStore::Limits).
+        // (ValueStore::Limits), and std::runtime_error for one that would
+        // have to be created in a graph that does not know every literal
+        // of its file (require_known_literals).
         Node literal(const std::string_view lexical, const std::string_view datatype, const std::string_view tag, bool* const created = nullptr)
         {
             if (created != nullptr) *created = false;
@@ -1017,6 +1039,7 @@ namespace zelph::network
             std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
 
             if (const Node existing = _values.find(lexical, datatype, tag)) return existing;
+            require_known_literals();
 
             // From this point onward, the store is no longer the one
             // that a network devoid of a value node leaves untouched,
@@ -1049,12 +1072,68 @@ namespace zelph::network
             return _values.parts(a, out);
         }
 
-        // The number of value nodes within the graph.
+        // The number of value nodes whose literal the graph holds: every
+        // value node, unless the graph holds value nodes without their
+        // texts (value_section).
         std::size_t literal_count() const
         {
             if (!_values_awake.load(std::memory_order_acquire)) return 0;
             std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
             return _values.size();
+        }
+
+        // What the load that brought the graph read of the value section
+        // of its file: how many of its chunks, and how many value nodes the
+        // graph holds without their text, which are those whose adjacency
+        // a load read and whose value it did not. All three are 0 for a
+        // graph that no load brought, and the first two for one from a
+        // file without a value section.
+        struct ValueSection
+        {
+            std::uint32_t chunks_in_file{0};
+            std::uint32_t chunks_read{0};
+            std::uint64_t textless{0};
+        };
+        ValueSection value_section() const
+        {
+            std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
+            ValueSection                        section = _value_section;
+            section.textless                            = _value_nodes_live - _value_nodes_with_text;
+            return section;
+        }
+
+        // What keeps the graph from knowing every literal that has a node
+        // in the file it was loaded from, the first that applies: a load
+        // that was refused after it had discarded the graph before it, and
+        // left what it had read by then; a load that did not read every
+        // chunk of the value section; a value node whose adjacency a load
+        // read and for which no chunk it read holds a value.
+        enum class ValueGap
+        {
+            none,
+            refused_load,
+            unread_chunks,
+            textless_nodes
+        };
+
+        // What refuses the creation of a value node in this graph, as the
+        // message of the refusal, or an empty text where a value node is
+        // created. literal() refuses with it, and a caller on a thread
+        // that only looks a literal up says the same where the graph
+        // would not create the node on any thread.
+        std::string value_creation_refusal() const
+        {
+            std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
+            return value_creation_refusal_locked();
+        }
+
+        // Records that a load was refused after it had discarded the graph
+        // before it: what it left holds a part of its file, and no value
+        // node is created in it until the next load has cleared the graph
+        // once more (begin_value_load).
+        void note_refused_load()
+        {
+            _load_refused.store(true, std::memory_order_release);
         }
 
         static inline Node mix_bits(Node seed, Node value)
@@ -2199,8 +2278,9 @@ namespace zelph::network
         node_map _nodes;
 
         // The entries where either the left or right side is absent (see
-        // node_entry), written with the map: both stay 0 unless a partial
-        // load read one side of a node without the other.
+        // node_entry), written with the map and with the array of value
+        // nodes, whose entries they count as well: both stay 0 unless a
+        // partial load read one side of a node without the other.
         std::size_t _absent_left{0};
         std::size_t _absent_right{0};
 
@@ -2221,9 +2301,14 @@ namespace zelph::network
         // as gone change solely when both adjacency locks are held
         // exclusively, and a side's sets are updated under that side's
         // lock, as for the node map. `_value_nodes_live` counts the entries
-        // that are not gone.
+        // that are not gone, those with one side among them, which
+        // _absent_left and _absent_right count beside those of the map, and
+        // `_value_nodes_with_text` those among them whose literal the store
+        // holds: every one of them, unless a load left texts of its file
+        // unread (value_section).
         value_node_array _value_nodes;
         std::size_t      _value_nodes_live{0};
+        std::size_t      _value_nodes_with_text{0};
 
         // The entry of `n`: the node map's, or, for a value node, the one in
         // the array at its sequence number, or null if neither holds it,
@@ -2253,13 +2338,14 @@ namespace zelph::network
 
         // The entry of the value node `n` in the array, or null if the
         // array holds none at its sequence number or holds that of a node
-        // that is gone.
+        // that is gone, which has two absent sides. An entry of which a
+        // partial load read one side is an entry, as in the node map.
         ZELPH_NOINLINE const node_entry* value_entry(const Node n) const
         {
             const std::uint64_t sequence = n & ValueStore::id_payload;
             if (sequence >= _value_nodes.size()) return nullptr;
             const node_entry& entry = _value_nodes[static_cast<std::size_t>(sequence)];
-            return entry.left.is_absent() ? nullptr : &entry;
+            return entry.left.is_absent() && entry.right.is_absent() ? nullptr : &entry;
         }
         node_entry* value_entry(const Node n)
         {
@@ -2310,7 +2396,8 @@ namespace zelph::network
         }
 
         // Calls `f` with each value node, in the order of the sequence
-        // numbers. Under the left lock at least.
+        // numbers: each entry with a left side, as exists() says. Under the
+        // left lock at least.
         template <typename F>
         void for_each_value_node(F&& f) const
         {
@@ -2331,6 +2418,7 @@ namespace zelph::network
             entry.left        = adjacency_set{};
             entry.right       = adjacency_set{};
             ++_value_nodes_live;
+            ++_value_nodes_with_text;
         }
 
         // Gives `n` both sides, present and empty. The callers have ensured
@@ -2360,13 +2448,27 @@ namespace zelph::network
         // opposite side as absent until it is read too. A side read twice
         // keeps the second reading.
         //
-        // A side of a value node is refused, and the node map stays without
-        // it: this engine writes no value node into a .bin, since every save
-        // refuses a network that holds one, and it reads none from a file
-        // (refuse_loaded_value_node).
+        // A side of a value node goes into the array of value nodes, at the
+        // sequence number of the node, and the node map stays without it
+        // (loaded_value_entry). The two counts of absent sides cover the
+        // entries of the array as they cover those of the map.
         void load_left(const Node n, adjacency_set&& adj)
         {
-            if (is_literal(n)) refuse_loaded_value_node(n);
+            if (is_literal(n))
+            {
+                node_entry& entry = loaded_value_entry(n);
+                if (entry.left.is_absent() && entry.right.is_absent())
+                {
+                    note_loaded_value_node(n);
+                    ++_absent_right;
+                }
+                else if (entry.left.is_absent())
+                {
+                    --_absent_left;
+                }
+                entry.left = std::move(adj);
+                return;
+            }
             const auto [it, inserted] = _nodes.try_emplace(n);
             if (inserted)
             {
@@ -2381,7 +2483,21 @@ namespace zelph::network
         }
         void load_right(const Node n, adjacency_set&& adj)
         {
-            if (is_literal(n)) refuse_loaded_value_node(n);
+            if (is_literal(n))
+            {
+                node_entry& entry = loaded_value_entry(n);
+                if (entry.left.is_absent() && entry.right.is_absent())
+                {
+                    note_loaded_value_node(n);
+                    ++_absent_left;
+                }
+                else if (entry.right.is_absent())
+                {
+                    --_absent_right;
+                }
+                entry.right = std::move(adj);
+                return;
+            }
             const auto [it, inserted] = _nodes.try_emplace(n);
             if (inserted)
             {
@@ -2395,16 +2511,84 @@ namespace zelph::network
             it->second.right = std::move(adj);
         }
 
-        // The refusals of create_entry, load_left and load_right, out of
-        // their way.
+        // The entry in the array for the value node `n` of a file, which
+        // the array is extended to hold. The literal counter of the file
+        // bounds the ids of its value nodes (begin_value_load): an id of
+        // the class from the counter upward is refused, and so is every id
+        // of the class in a file whose header records no counter, which
+        // holds no value node. Without the bound, a single entry with a
+        // high sequence number would make the load allocate an entry for
+        // every number below it.
+        ZELPH_NOINLINE node_entry& loaded_value_entry(const Node n)
+        {
+            const std::uint64_t sequence = n & ValueStore::id_payload;
+            const std::uint64_t counter  = _values.counter();
+            if (counter == 0)
+                throw std::runtime_error("The file holds node " + std::to_string(n) + ", whose id is of the class of value nodes (literals), but its header records no literal "
+                                                                                      "counter, below which every value node of a file lies. An engine without value nodes "
+                                                                                      "writes such a file when it saves a network that it loaded from a file with a value "
+                                                                                      "section: it writes the value nodes without their texts and without the counter.");
+            if (sequence >= counter)
+                throw std::runtime_error("The file holds node " + std::to_string(n) + ", whose id is of the class of value nodes (literals) with the sequence number "
+                                         + std::to_string(sequence) + ", but its header gives " + std::to_string(counter)
+                                         + " as the literal counter, below which every value node of a file lies.");
+            while (_value_nodes.size() <= sequence)
+                _value_nodes.emplace_back(node_entry{adjacency_set::absent(), adjacency_set::absent()});
+            return _value_nodes[static_cast<std::size_t>(sequence)];
+        }
+
+        // Counts a value node whose entry a load has just made, and counts
+        // it among those with a text if the store holds its literal already.
+        void note_loaded_value_node(const Node n)
+        {
+            ++_value_nodes_live;
+            if (_values.holds(n)) ++_value_nodes_with_text;
+        }
+
+        // The refusal of create_entry, out of its way.
         [[noreturn]] static void refuse_value_node_in_map(const Node n)
         {
             throw std::logic_error("Network: node " + std::to_string(n) + " is of the class of value nodes, whose adjacency lies in the array of value nodes, and only Network::literal creates one");
         }
-        [[noreturn]] static void refuse_loaded_value_node(const Node n)
+
+        // What a load does for the value nodes of its file: begin_value_load
+        // with what the header says, once the graph is cleared; the
+        // adjacency chunks (load_left, load_right); and, for each chunk of
+        // the value section it reads, the values of the chunk (load_value)
+        // and value_chunk_read. Without the adjacency locks, as the load
+        // fills the node map.
+        //
+        // `counter` is the literal counter of the file and `chunks` the
+        // number of chunks of its value section. Until each of them has
+        // been read, the graph lacks texts of its file, and no value node
+        // is created in it (require_known_literals). What an earlier load
+        // left is gone with the graph it left, a refused one included.
+        void begin_value_load(const std::uint64_t counter, const std::uint32_t chunks)
         {
-            throw std::runtime_error("The file holds node " + std::to_string(n) + ", whose id is of the class of value nodes (literals): this engine stores no value node in a .bin "
-                                                                                  "and reads none from one.");
+            _load_refused.store(false, std::memory_order_release);
+            _value_section                = {};
+            _value_section.chunks_in_file = chunks;
+            _values_partial.store(chunks != 0, std::memory_order_release);
+            if (counter == 0 && chunks == 0) return;
+
+            std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+            _values.set_counter(counter);
+            _values_awake.store(true, std::memory_order_release);
+        }
+
+        // Enters the literal of the value node `id` of a chunk into the
+        // store (ValueStore::load), and counts the node among those with a
+        // text if the graph holds its adjacency. Under the store's lock.
+        void load_value(const Node id, const std::uint32_t datatype, const std::uint32_t tag, const std::string_view lexical)
+        {
+            _values.load(id, datatype, tag, lexical);
+            if (value_entry(id) != nullptr) ++_value_nodes_with_text;
+        }
+
+        // Called once a chunk of the value section has been read whole.
+        void value_chunk_read()
+        {
+            if (++_value_section.chunks_read == _value_section.chunks_in_file) _values_partial.store(false, std::memory_order_release);
         }
 
         // Sizes the node map before a load inserts `requested` entries
@@ -2598,19 +2782,102 @@ namespace zelph::network
         // store.
         std::atomic<bool> _values_awake{false};
 
+        // What the most recent load read of the value section of its file
+        // (value_section), whether it left chunks of the section unread,
+        // and whether it was refused after it had cleared the graph
+        // (ValueGap). Written by a load alone, which sets all three anew
+        // once it has cleared the graph (begin_value_load), and by what
+        // handles its refusal (note_refused_load).
+        ValueSection      _value_section;
+        std::atomic<bool> _values_partial{false};
+        std::atomic<bool> _load_refused{false};
+
+        // See ValueGap. Under the left lock at least, which every writer of
+        // the two counts of value nodes holds.
+        ValueGap value_gap_locked() const
+        {
+            if (_load_refused.load(std::memory_order_acquire)) return ValueGap::refused_load;
+            if (_values_partial.load(std::memory_order_acquire)) return ValueGap::unread_chunks;
+            return _value_nodes_live != _value_nodes_with_text ? ValueGap::textless_nodes : ValueGap::none;
+        }
+
+        // Refuses the creation of a value node in a graph that does not
+        // know every literal of its file. On the path that would create
+        // the node, under both adjacency locks: two flags that only a load
+        // sets, and the two counts of value nodes.
+        void require_known_literals() const
+        {
+            if (value_gap_locked() != ValueGap::none) throw std::runtime_error(value_creation_refusal_locked());
+        }
+
+        // The chunks of the value section that the load read, as a clause.
+        std::string chunks_read_text() const
+        {
+            return std::to_string(_value_section.chunks_read) + " of the " + std::to_string(_value_section.chunks_in_file)
+                 + (_value_section.chunks_in_file == 1 ? " chunk" : " chunks") + " of the value section of its file";
+        }
+
+        // See value_creation_refusal. Under the left lock at least.
+        ZELPH_NOINLINE std::string value_creation_refusal_locked() const
+        {
+            switch (value_gap_locked())
+            {
+            case ValueGap::none:
+                break;
+            case ValueGap::refused_load:
+                return "Refused to create a value node: the last load was refused after it had discarded the network of the session, so the graph holds only what "
+                       "that load had read and does not know every literal that has a node in its file, and the new node could be a second node for its literal. "
+                       "Use .new, or a load that goes through, to create value nodes.";
+            case ValueGap::unread_chunks:
+                return "Refused to create a value node: the network was loaded with " + chunks_read_text()
+                     + ", so the graph does not know every literal that has a node in that file, and the new node could be a second node for its literal. Load "
+                       "the file with every chunk of its value section to create value nodes.";
+            case ValueGap::textless_nodes:
+            {
+                const std::size_t textless = _value_nodes_live - _value_nodes_with_text;
+                return "Refused to create a value node: the network holds " + std::to_string(textless) + (textless == 1 ? " value node without its text (" : " value nodes without their texts (")
+                     + textless_reason_locked(textless)
+                     + "), so the graph does not know the literal of every value node it holds, and the new node could be a second node for one of those "
+                       "literals. No value node is created while the network holds one without its text.";
+            }
+            }
+            return {};
+        }
+
+        // Why `count` value nodes of the graph have no text, as a clause
+        // for the message of a refusal: of the creation of a value node
+        // (value_creation_refusal), and of a save that would write such a
+        // node. Under the left lock at least.
+        std::string textless_reason_locked(const std::size_t count) const
+        {
+            switch (value_gap_locked())
+            {
+            case ValueGap::refused_load:
+                return "the last load was refused after it had discarded the network of the session, and the graph holds only what that load had read";
+            case ValueGap::unread_chunks:
+                return "the network was loaded with " + chunks_read_text();
+            case ValueGap::none:
+            case ValueGap::textless_nodes:
+                break;
+            }
+            return std::string("the file that the network was loaded from holds no value for ") + (count == 1 ? "it" : "them");
+        }
+
         // Every value node forgotten during a load that replaces the
         // graph, its entry in the array of value nodes included: the nodes
         // from the file are not the ones the store described. Under both
         // adjacency locks, held exclusively. A store that took no value
         // node remains unchanged, and so does the array, which holds an
-        // entry only once the store has taken a value.
+        // entry only once the store has taken a value or a load has read
+        // the adjacency of a value node.
         void clear_values()
         {
             if (!_values_awake.load(std::memory_order_acquire)) return;
             std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
             _values.clear();
-            _value_nodes      = value_node_array();
-            _value_nodes_live = 0;
+            _value_nodes           = value_node_array();
+            _value_nodes_live      = 0;
+            _value_nodes_with_text = 0;
             _values_awake.store(false, std::memory_order_release);
         }
 

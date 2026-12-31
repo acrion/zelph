@@ -87,6 +87,10 @@ namespace zelph::network
             ManifestSection right;
             ManifestSection name_of_node;
             ManifestSection node_of_name;
+            // The chunks of the value section, under the key "values". A
+            // manifest of a network without value nodes has no such key,
+            // and neither has one written before the section existed.
+            ManifestSection values;
         };
 
         struct RouteSelectionResolution
@@ -124,7 +128,16 @@ namespace zelph::network
         // declaration's subject corresponds to the predicate itself,
         // meaning a version-2 sidecar holds the pair (P, ->) and is
         // therefore rejected instead of being trusted.
-        constexpr uint32_t pidx_version = 3;
+        //
+        // Version 4: the header holds the literal counter and the number
+        // of value nodes of the graph the index was built from. A value
+        // node takes no id from the node counter and stands outside the
+        // node map, so a file that was saved again with a fact over a new
+        // literal in the place of another fact has the three numbers of a
+        // version-3 header unchanged: such a sidecar would be taken for
+        // the new file, and is rejected. With the two numbers, a new value
+        // node makes a sidecar stale as a new named node does.
+        constexpr uint32_t pidx_version = 4;
 
         struct PidxHeader
         {
@@ -134,6 +147,8 @@ namespace zelph::network
             uint64_t node_count;
             uint64_t last;
             uint64_t last_var;
+            uint64_t literal_counter;
+            uint64_t value_node_count;
             uint64_t pair_count;
         };
 
@@ -941,6 +956,7 @@ namespace zelph::network
             manifest.right        = parse_section_chunks(sections_obj, "right");
             manifest.name_of_node = parse_section_chunks(sections_obj, "nameOfNode");
             manifest.node_of_name = parse_section_chunks(sections_obj, "nodeOfName");
+            if (!find_json_object(sections_obj, "values").empty()) manifest.values = parse_section_chunks(sections_obj, "values");
 
             return manifest;
         }

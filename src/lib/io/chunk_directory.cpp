@@ -55,6 +55,16 @@ namespace zelph::io
             return length / min_entry_bytes;
         }
 
+        // The same for a chunk of the value section: each of its values has
+        // its node among the ids of the chunk, a word that is not zero and
+        // takes two packed bytes at least. Its other lists may pack to
+        // nothing, as the ends of empty lexical forms do.
+        constexpr std::uint64_t max_value_entries(const std::uint64_t length)
+        {
+            constexpr std::uint64_t min_entry_bytes = 2;
+            return length / min_entry_bytes;
+        }
+
         // A directory can occupy up to this many times the size of the one a
         // save writes for the header's chunk counts: a later engine might
         // list sections that this one does not recognize, which are kept by
@@ -67,6 +77,23 @@ namespace zelph::io
         {
             return section == static_cast<std::uint16_t>(network::FileSection::LEFT)
                 || section == static_cast<std::uint16_t>(network::FileSection::RIGHT);
+        }
+
+        bool is_values(const std::uint16_t section)
+        {
+            return section == static_cast<std::uint16_t>(network::FileSection::VALUES);
+        }
+
+        // The sections a header declares chunks for, in the order of the
+        // file.
+        std::vector<std::pair<network::FileSection, std::uint64_t>> declared_sections(const DeclaredChunks& declared)
+        {
+            return {{network::FileSection::LEFT, declared.left},
+                    {network::FileSection::RIGHT, declared.right},
+                    {network::FileSection::NAME_OF_NODE, declared.name_of_node},
+                    {network::FileSection::NODE_OF_NAME, declared.node_of_name},
+                    {network::FileSection::ANNOTATIONS, declared.annotations},
+                    {network::FileSection::VALUES, declared.values}};
         }
     }
 
@@ -84,6 +111,8 @@ namespace zelph::io
             return "nodeOfName";
         case network::FileSection::ANNOTATIONS:
             return "annotation";
+        case network::FileSection::VALUES:
+            return "values";
         }
         return "section " + std::to_string(section);
     }
@@ -115,7 +144,8 @@ namespace zelph::io
                 header.getRightChunkCount(),
                 header.getNameOfNodeChunkCount(),
                 header.getNodeOfNameChunkCount(),
-                header.getAnnotationChunkCount()};
+                header.getAnnotationChunkCount(),
+                header.getValueChunkCount()};
     }
 
     ChunkDirectory read_chunk_directory(kj::BufferedInputStream& input, const std::uint64_t header_bytes, const std::uint64_t readable_bytes, const DeclaredChunks& declared)
@@ -136,13 +166,7 @@ namespace zelph::io
         // including its segment table: what remains of a large file would
         // let a damaged table claim gigabytes.
         const std::uint64_t        available = readable_bytes > header_bytes ? readable_bytes - header_bytes : 0;
-        const std::uint64_t        allowed   = directory_size_multiple
-                                             * (directory_words({{network::FileSection::LEFT, declared.left},
-                                                                 {network::FileSection::RIGHT, declared.right},
-                                                                 {network::FileSection::NAME_OF_NODE, declared.name_of_node},
-                                                                 {network::FileSection::NODE_OF_NAME, declared.node_of_name},
-                                                                 {network::FileSection::ANNOTATIONS, declared.annotations}})
-                                                + 1);
+        const std::uint64_t        allowed   = directory_size_multiple * (directory_words(declared_sections(declared)) + 1);
         std::vector<std::uint64_t> words;
         std::size_t                expected = 1;
         while (expected > words.size())
@@ -189,14 +213,7 @@ namespace zelph::io
 
         // Each section declared by the header appears once, with as many
         // chunks as the header declares.
-        const std::pair<network::FileSection, std::uint32_t> sections[] = {
-            {network::FileSection::LEFT, declared.left},
-            {network::FileSection::RIGHT, declared.right},
-            {network::FileSection::NAME_OF_NODE, declared.name_of_node},
-            {network::FileSection::NODE_OF_NAME, declared.node_of_name},
-            {network::FileSection::ANNOTATIONS, declared.annotations},
-        };
-        for (const auto& [section, count] : sections)
+        for (const auto& [section, count] : declared_sections(declared))
         {
             const auto id    = static_cast<std::uint16_t>(section);
             const auto times = std::count_if(directory.sections.begin(), directory.sections.end(), [id](const DirectorySection& listed)
@@ -240,15 +257,20 @@ namespace zelph::io
                 }
                 previous = name;
 
-                if (is_adjacency(section.section) && chunk.entries > network::serialization::chunk_entries)
+                // What a load reserves from: the node map from the entries
+                // of the adjacency chunks, the content index of the value
+                // store from those of the value chunks.
+                if (!is_adjacency(section.section) && !is_values(section.section)) continue;
+                if (chunk.entries > network::serialization::chunk_entries)
                 {
                     deviations.push_back(name + " holds " + std::to_string(chunk.entries) + " entries, more than a chunk holds ("
                                          + std::to_string(network::serialization::chunk_entries) + ")");
                 }
-                if (is_adjacency(section.section) && chunk.entries > max_adjacency_entries(chunk.length))
+                const std::uint64_t room = is_values(section.section) ? max_value_entries(chunk.length) : max_adjacency_entries(chunk.length);
+                if (chunk.entries > room)
                 {
                     deviations.push_back(name + " holds " + std::to_string(chunk.entries) + " entries, more than its " + std::to_string(chunk.length)
-                                         + " bytes can hold (" + std::to_string(max_adjacency_entries(chunk.length)) + ")");
+                                         + " bytes can hold (" + std::to_string(room) + ")");
                 }
             }
         }

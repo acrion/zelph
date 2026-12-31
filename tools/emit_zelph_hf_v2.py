@@ -17,6 +17,7 @@ shard tree under `shards/`:
       <manifest-name>.hf-v2.json
       artifact.index.json
       shards/{left,right,nameOfNode,nodeOfName}/chunk-*.capnp-packed
+      shards/values/chunk-*.capnp-packed   (a network with value nodes)
 
 Uploading `<output-dir>` to the repo as `<artifact-name>` therefore publishes
 exactly the layout the manifest advertises; the tool prints the matching
@@ -43,6 +44,11 @@ from pathlib import Path
 from typing import Any
 
 SECTION_NAMES = ("left", "right", "nameOfNode", "nodeOfName")
+
+# The value section holds the texts of the value nodes, the nodes of literals.
+# Only the index of a network that has value nodes lists it, and only then
+# does the manifest carry it.
+OPTIONAL_SECTION_NAMES = ("values",)
 
 
 def parse_args() -> argparse.Namespace:
@@ -155,12 +161,20 @@ def copy_range(
             )
 
 
+def section_names(index: dict[str, Any]) -> tuple[str, ...]:
+    """The sections the manifest carries: the four every network has, and
+    each optional one that the index lists."""
+    return SECTION_NAMES + tuple(
+        name for name in OPTIONAL_SECTION_NAMES if index.get(name)
+    )
+
+
 def build_sections(
     index: dict[str, Any], artifact_root: str
 ) -> dict[str, dict[str, Any]]:
     shard_prefix = f"{artifact_root}/shards"
     sections: dict[str, dict[str, Any]] = {}
-    for section_name in SECTION_NAMES:
+    for section_name in section_names(index):
         entries = sorted(
             index[section_name],
             key=lambda e: (int(e["chunkIndex"]), str(e.get("lang", ""))),
@@ -193,6 +207,8 @@ def build_sections(
             if lang:
                 chunk["lang"] = lang
                 langs.add(lang)
+            if "datatype" in entry:
+                chunk["datatype"] = entry["datatype"]
             chunks.append(chunk)
             total_bytes += length
         section: dict[str, Any] = {
@@ -286,7 +302,7 @@ def build_manifest(
         "hfObjects": hf_objects,
         "selectorModel": {
             "unit": "section-chunk",
-            "supportedSections": list(SECTION_NAMES),
+            "supportedSections": list(sections),
             "supportedOperations": [
                 "header-probe",
                 "selected-chunk-read",

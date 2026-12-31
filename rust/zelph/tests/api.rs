@@ -349,37 +349,125 @@ fn a_literal_is_a_value_node_found_by_its_content() {
     );
 }
 
-// A file does not yet store the texts of value nodes, so a save refuses a
-// network that holds one and states this explicitly. The refusal occurs before
-// the target is opened: a file that exists preserves its content, and once the
-// value node is gone the network is saved just like any other.
+// A file holds the value store, so a network saved with value nodes gives each
+// literal back under the node it had: the statements of the file name a value
+// node by its id. A lexical form keeps a zero byte through the file.
 #[test]
-fn a_network_that_holds_a_value_node_is_refused_by_save() {
+fn a_saved_network_gives_its_value_nodes_back() {
     let _guard = engine_lock();
-    let z = silent_engine();
+    const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+    const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
     let path = std::env::temp_dir().join("zelph_rust_value_node_save.bin");
-    std::fs::write(&path, "an earlier network").unwrap();
-
-    let holds = z.resolve("holds").unwrap();
-    let x = z.resolve("x").unwrap();
-    z.fact(x, holds, &[x]).unwrap();
-
-    // The value node is created within a cluster, which subsequently removes
-    // it via its drop.
-    z.cluster(Some("scratch")).unwrap();
-    z.literal("v", "http://www.w3.org/2001/XMLSchema#string", None).unwrap();
-    z.cluster(None).unwrap();
-
-    let err = z.save(&path).expect_err("a network with a value node");
-    assert_eq!(err.kind(), ErrorKind::Runtime);
-    assert!(err.message().contains("the network holds 1 value node (literals)"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "an earlier network");
-
-    z.drop_cluster("scratch").unwrap();
-    z.save(&path).unwrap();
-    assert_ne!(std::fs::read(&path).unwrap(), b"an earlier network".to_vec());
     let _ = std::fs::remove_file(&path);
+
+    let (plain, tagged, holder, holds) = {
+        let z = silent_engine();
+        let plain = z.literal("a\0b", XSD_STRING, None).unwrap();
+        let tagged = z.literal("Berlin", LANG_STRING, Some("de")).unwrap();
+        let holder = z.resolve("holder").unwrap();
+        let holds = z.resolve("holds").unwrap();
+        z.fact(holder, holds, &[plain]).unwrap();
+        z.save(&path).unwrap();
+        (plain, tagged, holder, holds)
+    };
+
+    let z = silent_engine();
+    z.load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let parts = z.literal_parts(plain).unwrap().expect("a value node");
+    assert_eq!(parts.lexical, "a\0b");
+    assert_eq!(parts.lexical.len(), 3);
+    assert_eq!(parts.datatype, XSD_STRING);
+    assert_eq!(parts.lang, None);
+
+    let parts = z.literal_parts(tagged).unwrap().expect("a value node");
+    assert_eq!(parts.lexical, "Berlin");
+    assert_eq!(parts.datatype, LANG_STRING);
+    assert_eq!(parts.lang.as_deref(), Some("de"));
+
+    // The content finds the node again, and the statement still holds it.
+    assert_eq!(z.literal("a\0b", XSD_STRING, None).unwrap(), plain);
+    assert_eq!(z.targets(holder, holds).unwrap(), vec![plain]);
+}
+
+// A load that is refused after it has discarded the graph leaves a part of
+// its file, and the graph then does not know every literal that has a node in
+// that file. `literal` finds a literal whose text was read and refuses to
+// create a node, with the reason; `literal_parts` answers `None` for the
+// value node that was left without its text; and `save` refuses to write that
+// node, before it touches its target. The file is a saved one with a single
+// byte changed, as a damaged file has it: the first letter of the language
+// tag in uppercase, which a load refuses in the last chunk of the value
+// section, once it has read the chunk ahead of it.
+#[test]
+fn a_graph_that_a_refused_load_left_creates_no_value_node_and_is_not_saved() {
+    let _guard = engine_lock();
+    const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+    const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+
+    let path = std::env::temp_dir().join("zelph_rust_value_node_refused.bin");
+    let target = std::env::temp_dir().join("zelph_rust_value_node_refused_target.bin");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&target);
+
+    let (plain, tagged) = {
+        let z = silent_engine();
+        let plain = z.literal("plain", XSD_STRING, None).unwrap();
+        let tagged = z.literal("Berlin", LANG_STRING, Some("de-rusttest")).unwrap();
+        let holder = z.resolve("holder").unwrap();
+        let holds = z.resolve("holds").unwrap();
+        z.fact(holder, holds, &[plain]).unwrap();
+        z.fact(holder, holds, &[tagged]).unwrap();
+        z.save(&path).unwrap();
+        (plain, tagged)
+    };
+
+    // The first eight bytes of the tag fill a word of the chunk, which the
+    // packing of the file leaves as it is.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let tag = b"de-rustt";
+    let at = bytes
+        .windows(tag.len())
+        .rposition(|window| window == tag)
+        .expect("the tag in the value chunk");
+    bytes[at] = b'D';
+    std::fs::write(&path, &bytes).unwrap();
+
+    let z = silent_engine();
+    let refused = z.load(&path).expect_err("a tag in uppercase");
+    assert!(
+        refused.message().contains("is not one a value node keeps"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(z.literal("plain", XSD_STRING, None).unwrap(), plain);
+    assert!(z.literal_parts(tagged).unwrap().is_none());
+
+    let error = z
+        .literal("new", XSD_STRING, None)
+        .expect_err("no value node is created");
+    assert_eq!(error.kind(), ErrorKind::Runtime);
+    assert!(
+        error.message().starts_with(
+            "Refused to create a value node: the last load was refused after it had discarded the network of the session"
+        ),
+        "{error}"
+    );
+
+    let error = z
+        .save(&target)
+        .expect_err("a value node without its text is not written");
+    assert_eq!(error.kind(), ErrorKind::Runtime);
+    assert!(
+        error
+            .message()
+            .contains("the save would write 1 value node without its text"),
+        "{error}"
+    );
+    assert!(!target.exists());
 }
 
 // A program that walks a graph tells a blank node from a named node, a

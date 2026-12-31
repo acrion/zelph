@@ -409,6 +409,18 @@ if (Python3_Interpreter_FOUND)
                 "$<TARGET_FILE:zelph>" 0)
     endif ()
 
+    # --- the shard emitter -----------------------------------------------------
+    #
+    # tools/emit_zelph_hf_v2.py writes the manifest and the shards of a
+    # published network. The doctest suite loads manifests that it writes
+    # itself in the emitter's shape; this runs the emitter on a file that the
+    # binary saved and loads the result, for the value section, which the
+    # emitter carries for a network with value nodes and for no other.
+    if (TARGET zelph)
+        zelph_add_check_test(shard_emitter_carries_the_value_section "${CMAKE_SOURCE_DIR}/tools/check_shard_emitter.py"
+                "$<TARGET_FILE:zelph> ${CMAKE_SOURCE_DIR}/tools/emit_zelph_hf_v2.py" 0)
+    endif ()
+
     # --- what the REPL prints around an input ----------------------------------
     #
     # The library determines via its .timer setting whether a timing line is

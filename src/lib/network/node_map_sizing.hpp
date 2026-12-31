@@ -142,6 +142,29 @@ namespace zelph::network::node_map_sizing
         return static_cast<std::uint64_t>(static_cast<float>(max_buckets) * large_factor);
     }
 
+    // The entries of each chunk of an adjacency section that go into the
+    // node map, given the entries of each chunk as the chunk directory
+    // records them and the number of value nodes the file holds, which is
+    // the number of entries of its value section. The adjacency of a value
+    // node goes into an array of its own (value_node_array), and a save
+    // writes the value nodes behind the nodes of the map in both sections:
+    // `values` entries, counted from the end of the section, are theirs.
+    // Reserved for them, the map would hold buckets for nodes that never
+    // enter it, and a bucket array twice as large wherever they carry it
+    // past a doubling. In a file that holds the adjacency of fewer value
+    // nodes than it holds values, as the save of a view may write it, the
+    // result is short by the difference, and the map grows by it.
+    inline std::vector<std::uint64_t> without_value_nodes(std::vector<std::uint64_t> entries, std::uint64_t values)
+    {
+        for (std::size_t chunk = entries.size(); chunk != 0 && values != 0; --chunk)
+        {
+            const std::uint64_t theirs = (std::min)(entries[chunk - 1], values);
+            entries[chunk - 1] -= theirs;
+            values -= theirs;
+        }
+        return entries;
+    }
+
     // The entries a load reserves before inserting any: the nodes held by
     // the chunks it reads, as the chunk directory of its file records them,
     // `left` and `right` holding the entries of each chunk within the two
@@ -154,7 +177,8 @@ namespace zelph::network::node_map_sizing
     // counts, regardless of whether the load reads it in one section or in
     // both. A directory is trusted only after it matches its file, which
     // bounds the entries of each chunk via serialization::chunk_entries and
-    // through its byte size.
+    // through its byte size. The entries are those of the node map
+    // (without_value_nodes).
     template <typename Selection>
     std::uint64_t load_reserve(const std::vector<std::uint64_t>& left, const std::vector<std::uint64_t>& right, const Selection* const left_selected, const Selection* const right_selected)
     {

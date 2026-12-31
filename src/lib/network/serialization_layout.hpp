@@ -27,6 +27,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 // How a saved network is laid out in the file, in the two numbers that decide
 // what the write costs in RAM. Kept out of zelph_impl.hpp, which only
@@ -37,6 +38,12 @@ namespace zelph::network::serialization
     // also the granularity at which a partial load can pick pieces out of a
     // file (see manifest_loader.hpp).
     inline constexpr std::size_t chunk_entries = 1000000;
+
+    // The bytes of lexical forms that a chunk of the value section holds at
+    // most, beside the bound of chunk_entries on its values. The text of a
+    // chunk is one Cap'n Proto blob, which holds less than 2^29 bytes, and a
+    // partial load reads a chunk whole: 256 MiB keep it within both.
+    inline constexpr std::uint64_t value_chunk_text_bytes = std::uint64_t{256} << 20;
 
     // First segment of a message, in WORDS.
     //
@@ -60,5 +67,16 @@ namespace zelph::network::serialization
         constexpr std::size_t words_per_entry = 8;
         constexpr std::size_t floor_words     = 1024;
         return std::max(floor_words, entries * words_per_entry);
+    }
+
+    // The same for a chunk of the value section. Two words per value cover
+    // its node, the end of its lexical form, and the index of its tag; the
+    // lexical forms take a word for every eight bytes, and the datatype and
+    // the tags of the chunk a few words more.
+    inline constexpr std::size_t value_first_segment_words(const std::size_t values, const std::uint64_t text_bytes)
+    {
+        constexpr std::size_t words_per_value = 2;
+        constexpr std::size_t floor_words     = 1024;
+        return std::max(floor_words, values * words_per_value + static_cast<std::size_t>(text_bytes / 8) + 64);
     }
 }

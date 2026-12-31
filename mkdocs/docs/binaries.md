@@ -79,13 +79,15 @@ This loads the entire network into memory. Afterwards, you can execute queries, 
 
 Tip: if you work with the full JSON file, zelph automatically creates a `.bin` cache file during the first import to speed up future runs.
 
-A `.bin` written by the engine features a chunk directory positioned after its header, which records the location of each chunk and the number of entries it holds ([The Chunk Directory](sharding.md#the-chunk-directory)). The load sizes the node map once based on this, for every node within the file, rather than allowing the map to expand during insertion. A file whose directory does not match it – such as one truncated by a download that terminated prematurely – is rejected before your network is discarded, and the message says what does not match. A file lacking a directory loads equally well, without that reserve, and without that protection: a load reads a truncated file of this kind up to the point where it breaks off, then fails there, once your previous network has already been discarded; the message states this and names `.new` as the method to restart. The directory also enforces its own constraints: a save needs a target capable of seeking back, and a file that includes a directory cannot be loaded from a pipe ([The Chunk Directory](sharding.md#the-chunk-directory)).
+A `.bin` written by the engine features a chunk directory positioned after its header, which records the location of each chunk and the number of entries it holds ([The Chunk Directory](sharding.md#the-chunk-directory)). The load sizes the node map once based on this, for every node of the file that enters it, rather than allowing the map to expand during insertion; a value node does not enter the map, and the load leaves the value nodes of the file out of the size. A file whose directory does not match it – such as one truncated by a download that terminated prematurely – is rejected before your network is discarded, and the message says what does not match. A file lacking a directory loads equally well, without that reserve, and without that protection: a load reads a truncated file of this kind up to the point where it breaks off, then fails there, once your previous network has already been discarded; the message states this and names `.new` as the method to restart. The directory also enforces its own constraints: a save needs a target capable of seeking back, and a file that includes a directory cannot be loaded from a pipe ([The Chunk Directory](sharding.md#the-chunk-directory)).
 
 The header of a `.bin` file records the predicates for which the network might hold a fact involving several objects ([Facts with Multiple Objects](logic.md#facts-with-multiple-objects)), and the load restores that record. A rule condition, or a statement within one, whose predicate falls within that set is matched through its atoms as well, because a fact with more objects states it too, and this incurs a higher cost than the single lookup otherwise employed. The Wikidata importer writes one object per fact, so a network it constructs records none. A file lacking such a record causes the network to be read as possibly containing such facts for every predicate until the next load; `.stat` then shows the line `Facts with multiple objects: may exist for every predicate (not recorded)`, and saving the network again does not alter this state, as the engine does not know which predicates hold such facts.
 
 The header also records which nodes in the network hold a variable – the patterns from its rules, and those left by a question – and the load operation inherits this record, ensuring that a loaded rule’s patterns do not count as facts. A network without a variable, which every network of data is, stores no information there. A file missing the record still loads successfully. When the load reads the whole file and finds no variable among its nodes, nothing is missing. Otherwise, the loaded nodes are examined individually for variables, wherever a question requires it: this costs a reasoning workload approximately 1 % of its instructions when it does not touch any loaded node and can nearly double them when it reads loaded rules, and the listings that count facts (`.list-predicate-usage`, `.list-predicate-value-usage`) count the patterns of the loaded rules among them. Saving such a network again omits the record, as the engine cannot determine which of the loaded nodes hold a variable, and so does a save of a network that holds a variable while the fact-path stores are off ([Performance Architecture](internals/performance.md#authoritative-bits-and-the-disarm-funnel) names what switches them off; while they are off, the same listings count the patterns of every rule). Such a network regains the record once it is built from its scripts or its dump.
 
 The header also records the rows of the namespace table used to map the network’s nodes ([IRIs and Prefixes](concepts.md#iris-and-prefixes)), and a load that replaces the network registers them again: an IRI refers to the same node in the loaded network as it did in the previously saved one, without the module that originally registered the row. A file lacking the record loads with only the engine’s own row, the one corresponding to its vocabulary. The engine’s own row is never included among the recorded rows: every engine holds it built in, and a load passes over a row for its namespace that a file holds.
+
+A network that holds [value nodes](rdf-spec/literals.md), the nodes of RDF literals, stores their texts in a value section behind the other sections, and its header records the literal counter, from which the loaded network numbers its value nodes on. A load gives each value node the id it had in the saved network and builds, from the section, the index that finds a literal by its content. A file without value nodes holds no chunk of the section and loads as a network without a value node ([Storage](rdf-spec/storage.md#the-value-section)). It records no counter where its network never held a value node; the file of a network whose value nodes are all removed, and a slice that keeps none of the value nodes of its source, record the counter that their network had reached, and the first value node of the loaded network takes that number. None of the files above holds a value node.
 
 The files above carry direct triples only, with one exception. A network **featuring the statement and qualifier layer** – what disjointness analysis reads – is what `wikidata-20260309-all-P11260.bin` is: the full dump combined with the _list item_ qualifiers of the _disjoint union of_ statements; see [Wikidata Qualifiers](qualifiers.md). Any other qualifier set is constructed using the `.wikidata-qualifiers` command from the JSON dump, and a published variant for it is a matter of asking: open an issue on [GitHub](https://github.com/acrion/zelph/issues).
 
@@ -107,6 +109,8 @@ A `.bin` file is internally organised into four sections of numbered chunks:
 Each section is divided into multiple chunks. For example, `wikidata-20260309-all-pruned-small.bin` contains 27 left chunks, 27 right chunks, 13 nameOfNode chunks, and 13 nodeOfName chunks (80 chunks in total). Behind the header, the chunk directory records the offset, the length, and the number of entries for each chunk.
 
 A network that includes [node annotations](janet.md#node-annotations) embeds them within a fifth section positioned after the others, which `.stat-file` lists as "Annotation Chunks"; a partial load skips reading this section.
+
+A network that holds [value nodes](rdf-spec/literals.md) keeps their texts in a further section behind that, the value section, which `.stat-file` lists as "Value Chunks". Each of its chunks holds the values of one datatype, at most a million of them and 256 MiB of lexical forms. A partial load reads this section as it reads the four above, and `values=` selects among its chunks.
 
 ### Inspecting a `.bin` File Before Loading
 
@@ -137,7 +141,7 @@ zelph> .index-file /path/to/file.bin /tmp/index.json
 Wrote byte-offset index to /tmp/index.json
 ```
 
-The resulting JSON file lists the byte offset and length for each chunk inside the `.bin` file, as well as for the header, whose range includes the chunk directory. This aids in comprehending the internal layout and serves as the foundation for creating manifest files (see [Manifest-Based Loading](#manifest-based-loading) below). Since it reads every chunk, it is also the command that notices a truncated or corrupted file – at the cost of a single pass across the entire file. It holds each chunk against the chunk directory as well and refuses to write an index when the two do not match.
+The resulting JSON file lists the byte offset and length for each chunk inside the `.bin` file, as well as for the header, whose range includes the chunk directory. The chunks of a value section stand under `values`, each with the `datatype` of its values. This aids in comprehending the internal layout and serves as the foundation for creating manifest files (see [Manifest-Based Loading](#manifest-based-loading) below). Since it reads every chunk, it is also the command that notices a truncated or corrupted file – at the cost of a single pass across the entire file. It holds each chunk against the chunk directory as well and refuses to write an index when the two do not match.
 
 ### Basic Partial Loading from a Local `.bin` File
 
@@ -175,9 +179,12 @@ zelph> .load-partial /path/to/file.bin meta-only
 | `right=5,6`          | Load only right-adjacency chunks 5 and 6                    |
 | `nameOfNode=0,1`     | Load only name-of-node chunks 0 and 1 (alias: `name=`)      |
 | `nodeOfName=0,1`     | Load only node-of-name chunks 0 and 1 (alias: `node-name=`) |
+| `values=0,1`         | Load only chunks 0 and 1 of the value section               |
 | `<section>=none`     | Skip that section entirely (also accepts `-`)               |
 | _(selector omitted)_ | Load all chunks of that section                             |
 | `meta-only`          | Load only the header; skip all chunk payloads               |
+
+A view that lacks a chunk of the value section holds the value nodes of that chunk with their statements and without their texts: such a node prints as `"??"^^??`, the load says how many there are among those whose adjacency it read, and no value node is created in the view, which does not know every literal of its file ([Partial Views](rdf-spec/storage.md#partial-views)). A `.bin` is read from its start, so a load that wants a value chunk reads past the sections ahead of it; a manifest reads the chunk at its place.
 
 A selector naming a chunk not present in the file is rejected before any loading, ensuring the network you already had remains intact – use `.index-file` (or `.stat-file` for the counts alone) to identify valid indices. The same applies to a file whose chunk directory does not match it, such as a truncated file. A load that fails *during reading*, due to a corrupted chunk or a truncated file lacking a chunk directory, is another case: the previous graph has already been discarded at that point, and the message reflects this, with `.new` serving as the path to recovery.
 
@@ -239,6 +246,8 @@ This produces a file containing byte offsets and lengths for the header and ever
   }
 }
 ```
+
+The manifest of a network with value nodes has a fifth entry under `sections`, `values`, with the chunks of its value section as the index lists them. A manifest without that entry leaves the section out, and the view it loads holds the value nodes without their texts.
 
 To generate a ready-to-use `zelph-hf-layout/v2` manifest plus individual shard files automatically, use the helper script in `tools/emit_zelph_hf_v2.py`:
 
@@ -308,7 +317,7 @@ When a manifest provides a **node route index** (a sidecar JSON file that maps n
 | `route-name=<name>`   | Resolve a name to the nodeOfName chunk that contains it                      |
 | `route-lang=<lang>`   | Language for the route-name lookup (required with `route-name`)              |
 
-Route selectors require manifest mode and a manifest that advertises `nodeRouteIndex` support. They can be combined with explicit chunk selectors.
+Route selectors require manifest mode and a manifest that advertises `nodeRouteIndex` support. They can be combined with explicit chunk selectors. A route names no chunk of the value section: with a route selector, a load reads the value chunks that `values=` names and no other.
 
 Example — load only the chunks that contain node ID 1:
 
@@ -379,7 +388,7 @@ Three consequences worth knowing:
 * **It is bound to the file it sits adjacent to.** A closure derived from one
   network fails to represent another, so the sidecar is only applicable to the
   `.bin` whose name it appends.
-* **A version bump silently discards old sidecars.** The format version is presently 3, under which a predicate’s own declaration `P ~ ->` is not considered a pair of its index; a file from any different version is ignored and rebuilt instead of being misinterpreted.
+* **A version bump silently discards old sidecars.** The format version is presently 4. Under it, a predicate’s own declaration `P ~ ->` is not considered a pair of its index, and a sidecar records the literal counter and the number of [value nodes](rdf-spec/literals.md) of its network beside the counts of the other nodes it is held against, so a network that was saved again with a fact over a new literal rebuilds the index as one with a new named node does. A file from any different version is ignored and rebuilt instead of being misinterpreted.
 
 ## Generation of the Pruned Files
 

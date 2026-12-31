@@ -77,6 +77,36 @@ TEST_CASE("save: the first message segment is sized from the data")
     CHECK(full_chunk < 128 * words_per_mib);
 }
 
+// The same for a chunk of the value section, whose size follows two numbers:
+// its values, and the bytes of their lexical forms, which the chunk holds in
+// one blob. The two bounds of a chunk are pinned beside it: the specification
+// gives them (rdf-spec/storage.md), a chunk at both still makes one message,
+// and its text stays within what a Cap'n Proto blob holds, which is less than
+// 2^29 bytes.
+TEST_CASE("save: the first segment of a value chunk is sized from its values and its text")
+{
+    constexpr std::size_t words_per_mib = (1024 * 1024) / 8;
+
+    CHECK(layout::chunk_entries == 1000000);
+    CHECK(layout::value_chunk_text_bytes == 256ull * 1024 * 1024);
+    CHECK(layout::value_chunk_text_bytes < (std::uint64_t{1} << 29));
+
+    CHECK(layout::value_first_segment_words(0, 0) > 0);
+    CHECK(layout::value_first_segment_words(10, 100) < words_per_mib);
+
+    // It follows the values, and it follows the text, a word for eight
+    // bytes.
+    CHECK(layout::value_first_segment_words(1000000, 0) > layout::value_first_segment_words(1000, 0));
+    CHECK(layout::value_first_segment_words(1000, 8 * 1024 * 1024) >= layout::value_first_segment_words(1000, 0) + words_per_mib);
+
+    // A chunk at both bounds: its text and a few words for each value, in a
+    // segment that a message can have (fewer than 2^29 words).
+    const std::size_t full_chunk = layout::value_first_segment_words(layout::chunk_entries, layout::value_chunk_text_bytes);
+    CHECK(full_chunk >= 256 * words_per_mib + layout::chunk_entries);
+    CHECK(full_chunk < 288 * words_per_mib);
+    CHECK(full_chunk < (std::size_t{1} << 29));
+}
+
 TEST_CASE("save: a network survives the round trip through a sized message")
 {
     namespace fs = std::filesystem;

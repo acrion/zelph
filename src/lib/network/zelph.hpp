@@ -139,6 +139,7 @@ namespace zelph::network
             std::vector<uint32_t> right;
             std::vector<uint32_t> nameOfNode;
             std::vector<uint32_t> nodeOfName;
+            std::vector<uint32_t> values;
             std::vector<uint64_t> route_nodes;
             std::string           route_name;
             std::string           route_lang;
@@ -146,6 +147,7 @@ namespace zelph::network
             bool                  right_explicit        = false;
             bool                  name_of_node_explicit = false;
             bool                  node_of_name_explicit = false;
+            bool                  values_explicit       = false;
             bool                  route_nodes_explicit  = false;
             bool                  route_name_explicit   = false;
         };
@@ -320,8 +322,12 @@ namespace zelph::network
         // the datatype is not an absolute IRI, the tag is malformed, or the
         // tag is incompatible with the datatype; what iri() throws for an
         // IRI to which it gives no node, when the datatype is such an IRI;
-        // and std::length_error when the value store has insufficient space
-        // for the literal. Any number of threads may invoke it
+        // std::length_error when the value store has insufficient space
+        // for the literal, which it has for no lexical form above the 256
+        // MiB that a chunk of the value section of a file holds; and
+        // std::runtime_error when the node would have to be created in a
+        // graph that creates none (value_node_refusal). Any number of
+        // threads may invoke it
         // simultaneously, just as they may call node(). The namespace table
         // is asked about the datatype in the same manner that iri() asks it
         // about an IRI, so on the thread that prepares the table, the first
@@ -334,11 +340,24 @@ namespace zelph::network
         // seeking only a node lookup refuses it in identical terms.
         Node find_literal(std::string_view lexical, std::string_view datatype, std::string_view lang = {}) const;
 
+        // What refuses the creation of a value node in this graph, as the
+        // message that literal() throws there, or an empty text where
+        // literal() creates one. A graph creates no value node while it
+        // does not know every literal that has a node in the file it was
+        // loaded from: after a load that left chunks of the value section
+        // out, after one that was refused once it had discarded the graph
+        // before it, and while it holds a value node without its text. It
+        // only reads, so any thread may ask: a caller that merely looks a
+        // literal up on another thread says with it why the literal has
+        // no node on any thread.
+        std::string value_node_refusal() const;
+
         // The lexical form, the datatype IRI, and the tag of a value
         // node: what literal() was given, the tag in lowercase, and empty
         // when no tag is present. Nothing for a node that is not a value
         // node, or for an id of that class whose text the graph does not
-        // hold. It only reads, so any thread may ask.
+        // hold: a value node that a load left without its text answers as
+        // a node that is none. It only reads, so any thread may ask.
         struct LiteralParts
         {
             std::string lexical;
@@ -347,7 +366,9 @@ namespace zelph::network
         };
         std::optional<LiteralParts> literal_parts(Node node) const;
 
-        // The number of value nodes within the graph.
+        // The number of value nodes whose literal the graph holds: every
+        // value node of the graph, unless a load left value nodes without
+        // their texts, which are not counted.
         std::size_t literal_count() const;
 
         // The node associated with an IRI, created when the graph does not

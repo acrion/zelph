@@ -29,6 +29,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "test_helpers.hpp"
 
 #include "network/reasoning.hpp"
+#include "network/value_store.hpp"
 
 #include <filesystem>
 #include <string>
@@ -225,6 +226,120 @@ TEST_CASE("slice: a slice keeps only the annotations of the nodes it keeps")
     CHECK(graph->annotations(kept_fact) == annotations{{"source", {"a kept fact"}}});
     CHECK(graph->annotations(dropped_node).empty());
     CHECK(graph->annotations(dropped_fact).empty());
+
+    fs::remove(file);
+}
+
+// A value node, the node of a literal, travels with a slice exactly when a
+// statement that the slice keeps holds it, as its object or as its subject,
+// and it travels with its text: the value section of the slice holds the
+// values of those nodes and of no other. The ids stay, since the statements
+// name the nodes by them, and so does the literal counter of the source: the
+// weights travel whole, each under a key made of the ids of its two nodes,
+// so a literal that the loaded slice created under the number of a value
+// node that stayed behind would take the weight of that node. The last value
+// node of the source stays behind here, so that the counter of the source
+// and the highest number in the slice are two numbers.
+//
+// A kept value node keeps the edges to the statements that are kept and
+// loses those to the statements that stay behind, as every kept node does:
+// an edge to a node that the file does not hold would name nothing after
+// the load.
+TEST_CASE("slice: a slice keeps the value nodes that its statements hold, with their texts")
+{
+    const auto        file        = slice_path("values");
+    const std::string xsd_string  = "http://www.w3.org/2001/XMLSchema#string";
+    const std::string xsd_integer = "http://www.w3.org/2001/XMLSchema#integer";
+    const std::string lang_string = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+
+    zelph::network::Node object = 0, subject = 0, other = 0, unheld = 0, in_rule = 0, last = 0, dropped = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        object                            = graph->literal("kept", xsd_string);
+        subject                           = graph->literal("7", xsd_integer);
+        other                             = graph->literal("other", xsd_string);
+        unheld                            = graph->literal("unheld", lang_string, "de");
+        graph->fact(graph->node("a"), graph->node("p"), {object});
+        graph->fact(subject, graph->node("p"), {graph->node("b")});
+        graph->fact(graph->node("a"), graph->node("q"), {other});
+        // A statement that stays behind holds a value node that is kept.
+        dropped = graph->fact(graph->node("c"), graph->node("q"), {object});
+        // Every rule travels with a slice, and with it a value node that a
+        // statement of its text holds.
+        interactive.process("%(def rule-value (zelph/literal \"in a rule\" \"" + xsd_string + "\"))");
+        interactive.process("(X r ,rule-value) => (X seen X)");
+        in_rule = graph->find_literal("in a rule", xsd_string);
+        REQUIRE(in_rule != 0);
+        // The value node with the highest number, which stays behind.
+        last = graph->literal("8", xsd_integer);
+        graph->fact(graph->node("b"), graph->node("q"), {last});
+        interactive.process(".save-predicates \"" + file.string() + "\" p");
+        CHECK(any_event_contains(collector, "Saved 2 fact(s)"));
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load \"" + file.string() + "\"");
+
+    CHECK(graph->literal_count() == 3);
+    REQUIRE(graph->literal_parts(in_rule).has_value());
+    CHECK(graph->literal_parts(in_rule)->lexical == "in a rule");
+    // Each of them is a node of the slice, with its own adjacency, and not
+    // only a text and an id that a statement names.
+    for (const zelph::network::Node kept : {object, subject, in_rule})
+    {
+        CAPTURE(kept);
+        CHECK(graph->exists(kept));
+    }
+    REQUIRE(graph->literal_parts(object).has_value());
+    CHECK(graph->literal_parts(object)->lexical == "kept");
+    CHECK(graph->literal_parts(object)->datatype == xsd_string);
+    REQUIRE(graph->literal_parts(subject).has_value());
+    CHECK(graph->literal_parts(subject)->lexical == "7");
+    CHECK(graph->literal_parts(subject)->datatype == xsd_integer);
+
+    // The value node of a statement that stayed behind stayed with it, and
+    // so did the one that no statement held: neither the node nor its text
+    // is in the slice.
+    for (const zelph::network::Node left_behind : {other, unheld, last})
+    {
+        CAPTURE(left_behind);
+        CHECK_FALSE(graph->exists(left_behind));
+        CHECK_FALSE(graph->literal_parts(left_behind).has_value());
+    }
+    // Nor is the statement that stayed behind among the edges of the value
+    // node it held.
+    CHECK_FALSE(graph->exists(dropped));
+    CHECK(graph->get_left(object).count(dropped) == 0);
+    CHECK(graph->get_right(object).count(dropped) == 0);
+    CHECK(graph->find_literal("other", xsd_string) == 0);
+    CHECK(graph->find_literal("unheld", lang_string, "de") == 0);
+
+    collector.clear();
+    interactive.process("a p X");
+    CHECK(answers_contain(collector, "a p \"kept\"^^xsd:string"));
+    collector.clear();
+    interactive.process("X p b");
+    CHECK(answers_contain(collector, "\"7\"^^xsd:integer p b"));
+    collector.clear();
+    interactive.process("a q X");
+    CHECK(collect_answers(collector).empty());
+
+    // A chunk for each datatype that the slice holds a value of, and none
+    // for the language-tagged strings.
+    collector.clear();
+    interactive.process(".stat-file \"" + file.string() + "\"");
+    CHECK(any_output_contains(collector, "Value Chunks: 2"));
+
+    // The source gave out six sequence numbers, and the slice numbers on
+    // from there. The value node with the highest number in the slice is
+    // the one of the rule, with the number 4: a counter read from the
+    // values of the file would give the number 5 out again, which the value
+    // node that stayed behind has.
+    CHECK(graph->literal("other", xsd_string) == (zelph::network::ValueStore::id_class | 6));
 
     fs::remove(file);
 }

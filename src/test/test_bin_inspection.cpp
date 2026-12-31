@@ -827,6 +827,164 @@ c p d
     fs::remove_all(f.root);
 }
 
+TEST_CASE("bin inspection: the value section is counted")
+{
+    // The texts of the value nodes, the nodes of literals, make a section of
+    // their own behind the annotations, in a network that holds value nodes
+    // and in no other. Both commands say so: the count of the header, and
+    // the place the walk finds for each chunk, with the datatype of its
+    // values. For every other file they say what they said before the
+    // section existed.
+    const Fixtures f = build();
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    const fs::path with_values = f.root / "values.bin";
+    process_lines(interactive, R"(
+a p b
+%(def v (zelph/literal "v" "http://www.w3.org/2001/XMLSchema#string"))
+%(def n (zelph/literal "1" "http://www.w3.org/2001/XMLSchema#integer"))
+a q ,v
+a r ,n
+)");
+    interactive.process(".save \"" + with_values.string() + "\"");
+
+    collector.clear();
+    interactive.process(".stat-file \"" + with_values.string() + "\"");
+    // A chunk for each of the two datatypes.
+    CHECK(printed_line(collector, "Value Chunks: 2"));
+    CHECK(printed_line(collector, "Total Chunks: 6"));
+    CHECK(printed_line(collector, "Chunk Directory: matches the file"));
+
+    const fs::path json = f.root / "values.json";
+    interactive.process(".index-file \"" + with_values.string() + "\" \"" + json.string() + "\"");
+    std::string index;
+    {
+        std::ifstream     in(json);
+        std::stringstream text;
+        text << in.rdbuf();
+        index = text.str();
+    }
+    const auto number_after = [&index](const std::size_t from, const std::string& key)
+    {
+        const std::size_t at = index.find("\"" + key + "\":", from);
+        REQUIRE(at != std::string::npos);
+        return std::stoull(index.substr(at + key.size() + 3));
+    };
+    const std::size_t section = index.find("\"values\": [");
+    REQUIRE(section != std::string::npos);
+    const std::size_t second = index.find("\"chunkIndex\":1", section);
+    REQUIRE(second != std::string::npos);
+    CHECK(number_after(section, "chunkIndex") == 0);
+    CHECK(index.find("\"datatype\":\"http://www.w3.org/2001/XMLSchema#string\"", section) < second);
+    CHECK(index.find("\"datatype\":\"http://www.w3.org/2001/XMLSchema#integer\"", second) != std::string::npos);
+    // The section begins where the names end and runs to the end of the file.
+    const std::size_t names = index.find("\"nodeOfName\": [");
+    REQUIRE(names != std::string::npos);
+    CHECK(number_after(names, "offset") + number_after(names, "length") == number_after(section, "offset"));
+    CHECK(number_after(section, "offset") + number_after(section, "length") == number_after(second, "offset"));
+    CHECK(number_after(second, "offset") + number_after(second, "length") == fs::file_size(with_values));
+
+    SUBCASE("a file without value nodes reports no section")
+    {
+        collector.clear();
+        interactive.process(".stat-file \"" + f.good.string() + "\"");
+        CHECK(printed_line(collector, "Total Chunks: 4"));
+        CHECK_FALSE(any_output_contains(collector, "Value Chunks"));
+
+        interactive.process(".index-file \"" + f.good.string() + "\" \"" + json.string() + "\"");
+        std::ifstream     in(json);
+        std::stringstream text;
+        text << in.rdbuf();
+        CHECK(text.str().find("values") == std::string::npos);
+        CHECK(text.str().find("datatype") == std::string::npos);
+    }
+    SUBCASE("a file cut inside the section is noticed by its directory")
+    {
+        const fs::path cut = f.root / "values-cut.bin";
+        copy_prefix(with_values, cut, static_cast<std::streamsize>(fs::file_size(with_values) - 8));
+        collector.clear();
+        interactive.process(".stat-file \"" + cut.string() + "\"");
+        CHECK(printed_line(collector, "Total Chunks: 6"));
+        CHECK(any_output_contains(collector, "values chunk 1 ends at byte"));
+        CHECK_THROWS_AS(interactive.process(".index-file \"" + cut.string() + "\" \"" + json.string() + "\""), std::runtime_error);
+        CHECK_THROWS_WITH_AS(interactive.process(".load \"" + cut.string() + "\""), doctest::Contains("values chunk 1 ends at byte"), std::runtime_error);
+    }
+    SUBCASE("a directory that gives a value chunk more values than it can hold is refused before the network is discarded")
+    {
+        // A load sizes the content index of the value store from the values
+        // that the directory records for the chunks it reads, so the
+        // directory is held to what a chunk holds and to what its bytes can
+        // hold: each value has its node in the chunk, a word that takes two
+        // packed bytes at least. The sections stand in the order of the
+        // file, the value section last.
+        const fs::path dense = f.root / "values-dense.bin";
+        std::string    difference;
+        SUBCASE("than its bytes hold")
+        {
+            fs::copy_file(with_values, dense);
+            std::uint64_t claimed = 0;
+            std::uint64_t length  = 0;
+            rewrite_directory(dense, [&](zelph::network::ChunkDirectory::Builder directory)
+                              {
+                auto chunk = directory.getSections()[5].getChunks()[0];
+                length     = chunk.getLength();
+                claimed    = length / 2 + 1;
+                chunk.setEntries(claimed); });
+            difference = "values chunk 0 holds " + std::to_string(claimed) + " entries, more than its " + std::to_string(length) + " bytes can hold ("
+                       + std::to_string(length / 2) + ")";
+        }
+        SUBCASE("than a chunk holds")
+        {
+            fs::copy_file(with_values, dense);
+            rewrite_directory(dense, [](zelph::network::ChunkDirectory::Builder directory)
+                              { directory.getSections()[5].getChunks()[1].setEntries(1000001); });
+            difference = "values chunk 1 holds 1000001 entries, more than a chunk holds (1000000)";
+        }
+        collector.clear();
+        interactive.process(".stat-file \"" + dense.string() + "\"");
+        CHECK(printed_line(collector, "Chunk Directory: does not match the file"));
+        CHECK(any_output_contains(collector, difference));
+        CHECK_THROWS_WITH_AS(interactive.process(".load \"" + dense.string() + "\""), doctest::Contains(difference), std::runtime_error);
+        CHECK_THROWS_WITH_AS(interactive.process(".load-partial \"" + dense.string() + "\" values=none"), doctest::Contains(difference), std::runtime_error);
+        // The session's network, value nodes included, is still there.
+        CHECK(interactive.graph()->get_node("a") != 0);
+        CHECK(interactive.graph()->literal_count() == 2);
+    }
+    SUBCASE("a count of value chunks that the file has no room for is refused")
+    {
+        // .stat-file holds the chunk counts of a header against the size of
+        // the file before it believes them, and the value chunks count with
+        // the others: a header that still parses may declare thousands of
+        // millions of them. The file here has no directory, where nothing
+        // else speaks against the count, and each of its other counts is 1.
+        const fs::path many = f.root / "values-many.bin";
+        write_without_directory(with_values, many, false, [](zelph::network::ZelphImpl::Builder header)
+                                { header.setValueChunkCount(2000000000); });
+        CHECK_THROWS_WITH_AS(interactive.process(".stat-file \"" + many.string() + "\""),
+                             doctest::Contains("declares 2000000004 chunks, which do not fit in " + std::to_string(fs::file_size(many)) + " bytes"),
+                             std::runtime_error);
+    }
+    SUBCASE(".index-file holds the values of a chunk against the directory")
+    {
+        // Within what its bytes can hold, a wrong count passes the check
+        // against the size of the file, and the walk is what finds it.
+        const fs::path miscounted = f.root / "values-miscounted.bin";
+        fs::copy_file(with_values, miscounted);
+        rewrite_directory(miscounted, [](zelph::network::ChunkDirectory::Builder directory)
+                          { directory.getSections()[5].getChunks()[0].setEntries(2); });
+        collector.clear();
+        interactive.process(".stat-file \"" + miscounted.string() + "\"");
+        CHECK(printed_line(collector, "Chunk Directory: matches the file"));
+        CHECK_THROWS_WITH_AS(interactive.process(".index-file \"" + miscounted.string() + "\" \"" + json.string() + "\""),
+                             doctest::Contains("the directory gives values chunk 0 2 entries, it holds 1"),
+                             std::runtime_error);
+    }
+
+    fs::remove_all(f.root);
+}
+
 TEST_CASE("bin inspection: a failed load says what happened to the network")
 {
     const Fixtures f = build();

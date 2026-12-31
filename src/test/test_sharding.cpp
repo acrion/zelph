@@ -107,6 +107,12 @@ namespace
         // index rather than a chunk selector.
         uint64_t alpha = 0;
 
+        // The two value nodes of an artifact that was asked for them
+        // (ArtifactShape::with_values): the literal "v" of xsd:string, in
+        // chunk 0 of the value section, and "1" of xsd:integer, in chunk 1.
+        uint64_t plain_value  = 0;
+        uint64_t number_value = 0;
+
         std::map<std::string, std::vector<ChunkInfo>> sections;
 
         // chunkIndex of the name chunks of one language, looked up rather
@@ -217,7 +223,18 @@ namespace
         // holds assigns a second chunk to both the left and the right
         // section.
         std::size_t further_nodes = 0;
+
+        // Two value nodes of two datatypes, each held by a statement, which
+        // gives the .bin a value section of two chunks.
+        bool with_values = false;
+
+        // False for manifests that do not name the value section of their
+        // .bin, as one written before the section existed does not.
+        bool values_in_manifest = true;
     };
+
+    const std::string xsd_string  = "http://www.w3.org/2001/XMLSchema#string";
+    const std::string xsd_integer = "http://www.w3.org/2001/XMLSchema#integer";
 
     // Build a complete artifact tree in `root`, mirroring what
     // tools/emit_zelph_hf_v2.py produces:
@@ -249,6 +266,14 @@ gamma ~ beta
             paths.alpha = node_id_of(interactive, collector, "alpha");
             for (std::size_t i = 0; i < shape.further_nodes; ++i)
                 interactive.graph()->var();
+            if (shape.with_values)
+            {
+                auto* const graph  = interactive.graph();
+                paths.plain_value  = graph->literal("v", xsd_string);
+                paths.number_value = graph->literal("1", xsd_integer);
+                graph->fact(graph->node("gamma"), graph->node("holds"), {paths.plain_value});
+                graph->fact(graph->node("gamma"), graph->node("counts"), {paths.number_value});
+            }
             interactive.process(".save \"" + paths.bin.string() + "\"");
 
             // Index, shards, and manifests are made from the file as it
@@ -273,7 +298,7 @@ gamma ~ beta
                 continue;
             }
 
-            for (const char* candidate : {"left", "right", "nameOfNode", "nodeOfName"})
+            for (const char* candidate : {"left", "right", "nameOfNode", "nodeOfName", "values"})
             {
                 if (line.find(std::string("\"") + candidate + "\": [") != std::string::npos) section = candidate;
             }
@@ -289,8 +314,12 @@ gamma ~ beta
         }
 
         REQUIRE(header_length > 0);
-        REQUIRE(paths.sections.size() == 4);
+        REQUIRE(paths.sections.size() == (shape.with_values ? 5 : 4));
         paths.header_length = header_length;
+
+        // The sections that the manifests name.
+        std::vector<const char*> listed{"left", "right", "nameOfNode", "nodeOfName"};
+        if (shape.with_values && shape.values_in_manifest) listed.push_back("values");
 
         // The artifact advertises a repository that does not exist: any
         // resolution that leaves the local tree must fail rather than
@@ -317,7 +346,7 @@ gamma ~ beta
              << "  \"sections\": {\n";
 
         bool first_section = true;
-        for (const char* name : {"left", "right", "nameOfNode", "nodeOfName"})
+        for (const char* name : listed)
         {
             if (!first_section)
             {
@@ -532,6 +561,175 @@ TEST_CASE("sharding: a seek-only manifest reads chunks from the .bin")
         interactive.process(".lang de");
         interactive.process(".node beta_de");
         CHECK(any_event_contains(collector, "beta_de")); });
+
+    fs::remove_all(artifact.root);
+}
+
+// A manifest names the chunks of the value section under the key "values",
+// each as a byte range of the .bin or as a shard of its own, and
+// `.load-partial` reads those that `values=` selects: all of them where the
+// selector is left out, as for every section. The texts of the value nodes
+// come from these chunks, so a load that reads them all holds each value
+// node with its literal, and one that leaves a chunk out holds the value
+// nodes of that chunk without their texts and creates no value node.
+TEST_CASE("sharding: a manifest names the chunks of the value section, and values= selects among them")
+{
+    ArtifactShape shape;
+    shape.with_values   = true;
+    const auto artifact = build_artifact(artifact_root("values"), shape);
+    REQUIRE(artifact.sections.at("values").size() == 2);
+
+    for (const auto& manifest : {artifact.sharded_manifest, artifact.seek_manifest})
+    {
+        CAPTURE(manifest.string());
+        with_fresh_session([&](auto& collector, auto& interactive)
+                           {
+            auto* const graph = interactive.graph();
+            interactive.process(".load-partial \"" + manifest.string() + "\"");
+            CHECK_FALSE(any_event_contains(collector, "has no local copy"));
+            CHECK_FALSE(any_event_contains(collector, "falling back to sequential"));
+            CHECK(any_event_contains(collector, "value chunks=2/2"));
+            CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+
+            CHECK(graph->literal_count() == 2);
+            CHECK(graph->find_literal("v", xsd_string) == artifact.plain_value);
+            CHECK(graph->find_literal("1", xsd_integer) == artifact.number_value);
+            CHECK(graph->format(artifact.plain_value) == "\"v\"^^xsd:string");
+            // The view knows every literal of the file, so it creates one.
+            CHECK(graph->literal("new", xsd_string) != 0);
+            CHECK(graph->literal_count() == 3); });
+
+        with_fresh_session([&](auto& collector, auto& interactive)
+                           {
+            auto* const graph = interactive.graph();
+            interactive.process(".load-partial \"" + manifest.string() + "\" values=1");
+            CHECK_FALSE(any_event_contains(collector, "falling back to sequential"));
+            CHECK(any_event_contains(collector, "value chunks=1/2"));
+            CHECK(any_event_contains(collector, "Value nodes without their texts: 1 (the load read 1 of the 2 chunks of the value section)"));
+
+            CHECK(graph->literal_count() == 1);
+            CHECK(graph->find_literal("1", xsd_integer) == artifact.number_value);
+            CHECK(graph->exists(artifact.plain_value));
+            CHECK_FALSE(graph->literal_parts(artifact.plain_value).has_value());
+            CHECK(graph->format(artifact.plain_value) == "\"??\"^^??");
+            CHECK_THROWS_WITH(graph->literal("new", xsd_string), doctest::Contains("the network was loaded with 1 of the 2 chunks of the value section")); });
+
+        with_fresh_session([&](auto& collector, auto& interactive)
+                           {
+            auto* const graph = interactive.graph();
+            interactive.process(".load-partial \"" + manifest.string() + "\" values=none");
+            CHECK(any_event_contains(collector, "value chunks=0/2"));
+            CHECK(any_event_contains(collector, "Value nodes without their texts: 2 (the load read 0 of the 2 chunks of the value section)"));
+            CHECK(graph->literal_count() == 0);
+            CHECK(graph->exists(artifact.number_value)); });
+
+        // A load of the header alone names, for every section, the chunks
+        // that are selected, and says that the payload is left out: the two
+        // value chunks read like the chunks of the four other sections, and
+        // not as the one section that counts what was read.
+        with_fresh_session([&](auto& collector, auto& interactive)
+                           {
+            interactive.process(".load-partial \"" + manifest.string() + "\" meta-only");
+            CHECK(any_event_contains(collector, "value chunks=2/2, route_requested=false, skip_payload=true"));
+            CHECK(interactive.graph()->literal_count() == 0); });
+    }
+
+    fs::remove_all(artifact.root);
+}
+
+// A manifest lists the chunks it knows of, and one that was written before
+// the value section existed, or for another purpose, does not name the
+// section. The header of the .bin still declares its chunks, so the load
+// knows that it has read none of them: the value nodes are there without
+// their texts, and none is created.
+TEST_CASE("sharding: a manifest that does not name the value section of its .bin leaves the value nodes without their texts")
+{
+    ArtifactShape shape;
+    shape.with_values        = true;
+    shape.values_in_manifest = false;
+    const auto artifact      = build_artifact(artifact_root("values-unlisted"), shape);
+
+    for (const auto& manifest : {artifact.sharded_manifest, artifact.seek_manifest})
+    {
+        CAPTURE(manifest.string());
+        with_fresh_session([&](auto& collector, auto& interactive)
+                           {
+            auto* const graph = interactive.graph();
+            interactive.process(".load-partial \"" + manifest.string() + "\"");
+            CHECK_FALSE(any_event_contains(collector, "falling back to sequential"));
+            CHECK(any_event_contains(collector, "value chunks=0/2"));
+            CHECK(any_event_contains(collector, "Value nodes without their texts: 2 (the load read 0 of the 2 chunks of the value section)"));
+            CHECK(graph->exists(artifact.plain_value));
+            CHECK(graph->format(artifact.plain_value) == "\"??\"^^??");
+            CHECK_THROWS_WITH(graph->literal("new", xsd_string), doctest::Contains("the network was loaded with 0 of the 2 chunks of the value section"));
+
+            // A chunk that the manifest does not list cannot be selected, and
+            // the refusal names the manifest: the file has the two chunks
+            // that the line of the load above counts.
+            CHECK_THROWS_WITH(interactive.process(".load-partial \"" + manifest.string() + "\" values=0"),
+                              doctest::Contains("Requested values chunk 0 but the manifest only lists 0 chunks of that section")); });
+    }
+
+    fs::remove_all(artifact.root);
+}
+
+// The chunks of the value section are held against the chunk directory of
+// the .bin as those of every section are: a manifest that gives one of them
+// another length belongs to another file, and is refused while the session's
+// network is still there.
+TEST_CASE("sharding: a manifest whose value chunk does not match the chunk directory is refused")
+{
+    ArtifactShape shape;
+    shape.with_values   = true;
+    const auto artifact = build_artifact(artifact_root("values-mismatch"), shape);
+
+    // The seek manifest of the artifact, with the first value chunk one
+    // byte longer.
+    const auto&       chunk   = artifact.sections.at("values").front();
+    const std::string length  = "{\"chunkIndex\": 0, \"length\": " + std::to_string(chunk.length) + ", \"offset\": " + std::to_string(chunk.offset) + "}";
+    const std::string longer  = "{\"chunkIndex\": 0, \"length\": " + std::to_string(chunk.length + 1) + ", \"offset\": " + std::to_string(chunk.offset) + "}";
+    std::string       text    = read_file(artifact.seek_manifest);
+    const std::size_t section = text.find("\"values\": {\"chunks\": [");
+    REQUIRE(section != std::string::npos);
+    const std::size_t at = text.find(length, section);
+    REQUIRE(at != std::string::npos);
+    text.replace(at, length.size(), longer);
+    const auto manifest = artifact.root / "net.values-mismatch.json";
+    std::ofstream(manifest) << text;
+
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        interactive.process("a p b");
+        CHECK_THROWS_WITH_AS(interactive.process(".load-partial \"" + manifest.string() + "\""),
+                             doctest::Contains("the manifest gives values chunk 0 " + std::to_string(chunk.length + 1) + " bytes, the directory " + std::to_string(chunk.length)),
+                             std::runtime_error);
+        collector.clear();
+        interactive.process("A p B");
+        CHECK(answers_contain(collector, "a p b")); });
+
+    fs::remove_all(artifact.root);
+}
+
+// The reserve of the node map counts the nodes that enter it. The adjacency
+// chunks of an artifact with value nodes hold two entries more than the map
+// takes, and the load leaves them out, whichever way it reads the chunks.
+TEST_CASE("sharding: a load through a manifest reserves the node map without the value nodes")
+{
+    ArtifactShape shape;
+    shape.with_values   = true;
+    const auto artifact = build_artifact(artifact_root("values-reserve"), shape);
+
+    for (const auto& source : {artifact.sharded_manifest, artifact.seek_manifest, artifact.bin})
+    {
+        CAPTURE(source.string());
+        with_fresh_session([&](auto&, auto& interactive)
+                           {
+            interactive.process(".load-partial \"" + source.string() + "\"");
+            const auto whole = interactive.graph()->node_map_state();
+            CHECK(whole.entries > 0);
+            CHECK(whole.reserved == whole.entries);
+            CHECK(static_cast<std::size_t>(interactive.graph()->count()) == whole.entries + 2); });
+    }
 
     fs::remove_all(artifact.root);
 }
@@ -1068,6 +1266,64 @@ TEST_CASE("sharding: a manifest that reads chunks from a .bin that is no regular
 
     fs::remove_all(artifact.root);
 }
+
+// The chunks of the value section are read from the .bin at their offsets as
+// those of every other section are, so a selection that reads nothing from
+// the .bin but a value chunk needs a .bin that can be sought as well, and is
+// refused before the pipe is opened. A value section that was left out of
+// that test let the load read the header from the pipe, discard the network
+// of the session, and open the pipe once more for the chunk.
+TEST_CASE("sharding: a manifest that reads a value chunk from a .bin that is no regular file is refused before the pipe is opened")
+{
+    ArtifactShape shape;
+    shape.with_directory       = false;
+    shape.with_values          = true;
+    const auto        artifact = build_artifact(artifact_root("pipe-bin-values"), shape);
+    const std::string bin      = read_file(artifact.bin);
+    const fs::path    path     = artifact.root / "net.pipe";
+
+    std::string manifest_text = read_file(artifact.seek_manifest);
+    const auto  named         = manifest_text.find(artifact.bin.generic_string());
+    REQUIRE(named != std::string::npos);
+    manifest_text.replace(named, artifact.bin.generic_string().size(), path.generic_string());
+    const fs::path manifest = artifact.root / "net.pipe.json";
+    std::ofstream(manifest) << manifest_text;
+
+    const std::string no_other_section = " left=none right=none nameOfNode=none nodeOfName=none";
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        interactive.process("a p b");
+        {
+            const OfferedPipe pipe(path, bin);
+            CHECK_THROWS_WITH_AS(interactive.process(".load-partial \"" + manifest.string() + "\"" + no_other_section),
+                                 doctest::Contains("it reads chunks at their offsets in '" + path.generic_string() + "', which is not a regular file"),
+                                 std::runtime_error);
+            CHECK(pipe.offered() == 0);
+        }
+        collector.clear();
+        interactive.process("A p B");
+        CHECK(answers_contain(collector, "a p b"));
+
+        // With one value chunk selected it is the same, and without the
+        // section the selection reads no chunk: the header alone is read
+        // from the pipe.
+        {
+            const OfferedPipe pipe(path, bin);
+            CHECK_THROWS_WITH_AS(interactive.process(".load-partial \"" + manifest.string() + "\"" + no_other_section + " values=1"),
+                                 doctest::Contains("which is not a regular file"),
+                                 std::runtime_error);
+            CHECK(pipe.offered() == 0);
+        }
+        {
+            const OfferedPipe pipe(path, bin);
+            collector.clear();
+            interactive.process(".load-partial \"" + manifest.string() + "\"" + no_other_section + " values=none");
+            CHECK(any_event_contains(collector, "value chunks=0/2"));
+            CHECK(pipe.offered() == 1);
+        } });
+
+    fs::remove_all(artifact.root);
+}
 #endif
 
 // No network published before the chunk directory possesses one, and a load
@@ -1475,6 +1731,35 @@ TEST_CASE("sharding: a routed and an explicit selector combine")
     fs::remove_all(artifact.root);
 }
 
+// A route names the chunks that hold a node in the two adjacency sections
+// and in the names, and none of the value section. With a route, the load
+// reads the routed chunks alone in every section, so it reads the value
+// chunks that `values=` names and no other: the view of a routed node holds
+// no text unless the selector asks for its chunk.
+TEST_CASE("sharding: a route selects no chunk of the value section, and values= adds one")
+{
+    ArtifactShape shape;
+    shape.with_values   = true;
+    const auto artifact = build_artifact(artifact_root("route-values"), shape);
+
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        interactive.process(".load-partial \"" + artifact.sharded_manifest.string() + "\" route-node=" + std::to_string(artifact.alpha));
+        CHECK(any_event_contains(collector, "value chunks=0/2"));
+        CHECK(interactive.graph()->literal_count() == 0);
+        CHECK(interactive.graph()->format(artifact.plain_value) == "\"??\"^^??");
+        CHECK_THROWS_WITH(interactive.graph()->literal("new", xsd_string), doctest::Contains("the network was loaded with 0 of the 2 chunks of the value section")); });
+
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        interactive.process(".load-partial \"" + artifact.sharded_manifest.string() + "\" route-node=" + std::to_string(artifact.alpha) + " values=0");
+        CHECK(any_event_contains(collector, "value chunks=1/2"));
+        CHECK(interactive.graph()->literal_count() == 1);
+        CHECK(interactive.graph()->format(artifact.plain_value) == "\"v\"^^xsd:string"); });
+
+    fs::remove_all(artifact.root);
+}
+
 TEST_CASE("sharding: route selectors are rejected without what they need")
 {
     const auto artifact = build_artifact(artifact_root("routebad"));
@@ -1606,6 +1891,35 @@ TEST_CASE("sharding: an unreadable shard falls back to the .bin and says so")
         collector.clear();
         interactive.process(".stat");
         CHECK(any_output_contains(collector, "Languages: 2")); });
+
+    fs::remove_all(artifact.root);
+}
+
+// The same for a shard of the value section: the .bin beside the manifest
+// holds the chunk that the shard could not give, and the loaded network has
+// the texts of its value nodes.
+TEST_CASE("sharding: an unreadable shard of the value section falls back to the .bin")
+{
+    ArtifactShape shape;
+    shape.with_values   = true;
+    const auto artifact = build_artifact(artifact_root("bad-value-shard"), shape);
+
+    const auto& chunk = artifact.sections.at("values").front();
+    const auto  shard = artifact.shards_dir / "values" / shard_file_name(chunk);
+    REQUIRE(fs::exists(shard));
+    std::ofstream(shard, std::ios::binary | std::ios::trunc);
+
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        interactive.process(".load-partial \"" + artifact.sharded_manifest.string() + "\"");
+        CHECK(any_event_contains(collector, "Shard chunk values/0 failed"));
+        CHECK(any_event_contains(collector, "falling back to sequential"));
+        CHECK_FALSE(any_event_contains(collector, "has no local copy"));
+
+        CHECK(interactive.graph()->literal_count() == 2);
+        CHECK(interactive.graph()->find_literal("v", xsd_string) == artifact.plain_value);
+        CHECK(interactive.graph()->find_literal("1", xsd_integer) == artifact.number_value);
+        CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts")); });
 
     fs::remove_all(artifact.root);
 }

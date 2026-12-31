@@ -260,6 +260,36 @@ TEST_CASE("node map: a load of the short last chunk reserves the entries it hold
     CHECK(sizing::load_reserve(p279, p279, &none, &last) == 5552);
 }
 
+// The adjacency sections hold the value nodes as well, behind the nodes of
+// the map, and the adjacency of a value node goes into an array of its own:
+// reserved for them, the map would hold buckets for nodes that never enter
+// it, and an array twice as large wherever they carry it past a doubling.
+// The file holds as many value nodes as its value section has entries, and
+// that many entries, counted from the end of each section, are theirs.
+TEST_CASE("node map: a load leaves the value nodes of the adjacency sections out of its reserve")
+{
+    using selection              = std::unordered_set<std::uint32_t>;
+    using entries                = std::vector<std::uint64_t>;
+    const selection* const whole = nullptr;
+    const selection        second{1}, third{2};
+    const entries          three{1000000, 1000000, 615};
+
+    CHECK(sizing::without_value_nodes(three, 0) == three);
+    CHECK(sizing::without_value_nodes(three, 615) == entries{1000000, 1000000, 0});
+    // Across the border of two chunks.
+    CHECK(sizing::without_value_nodes(three, 400615) == entries{1000000, 600000, 0});
+    CHECK(sizing::without_value_nodes(three, 2000615) == entries{0, 0, 0});
+    // More values than the section has entries, as in a view that the
+    // library saved without a side of its adjacency.
+    CHECK(sizing::without_value_nodes(three, 3000000) == entries{0, 0, 0});
+    CHECK(sizing::without_value_nodes({}, 5).empty());
+
+    const entries map = sizing::without_value_nodes(three, 400615);
+    CHECK(sizing::load_reserve(map, map, whole, whole) == 1600000);
+    CHECK(sizing::load_reserve(map, map, &second, &second) == 600000);
+    CHECK(sizing::load_reserve(map, map, &third, &third) == 0);
+}
+
 // The point of the reserve: a load places each node into a map that already
 // has room for all of them. 200 facts generate 617 nodes, a count that a
 // fresh engine's map -- initially with 32 buckets for its 15 nodes -- would
@@ -280,6 +310,47 @@ TEST_CASE("load: a load reserves the node map once and does not grow it while it
     CHECK(state.reserved == nodes);
     CHECK(state.growths == 0);
     CHECK(state.buckets == sizing::buckets_for(nodes, sizing::default_load_factor));
+
+    std::filesystem::remove(file);
+}
+
+// A network in which every fact holds a value node: 200 subjects, 200 facts
+// and a predicate in the map, and 200 value nodes in the array beside it.
+// The chunk directory records all of them as entries of the two adjacency
+// sections, and the load reserves the map for those among them that enter
+// it, in a whole load and in a partial one.
+TEST_CASE("load: a load reserves the node map for the nodes that enter it, and not for the value nodes")
+{
+    const auto  file        = std::filesystem::temp_directory_path() / "zelph_node_map_values.bin";
+    std::size_t nodes       = 0;
+    std::size_t map_entries = 0;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        for (std::size_t i = 0; i < 200; ++i)
+            graph->fact(graph->node("s" + std::to_string(i)), graph->node("p"), {graph->literal(std::to_string(i), "http://www.w3.org/2001/XMLSchema#integer")});
+        interactive.process(".save \"" + file.string() + "\"");
+        nodes       = static_cast<std::size_t>(graph->count());
+        map_entries = graph->node_map_state().entries;
+    }
+    REQUIRE(nodes == map_entries + 200);
+
+    for (const std::string load : {".load", ".load-partial"})
+    {
+        CAPTURE(load);
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        REQUIRE(map_entries > sizing::capacity(interactive.graph()->node_map_state().buckets, sizing::default_load_factor));
+        interactive.process(load + " \"" + file.string() + "\"");
+
+        const auto state = interactive.graph()->node_map_state();
+        CHECK(static_cast<std::size_t>(interactive.graph()->count()) == nodes);
+        CHECK(state.entries == map_entries);
+        CHECK(state.reserved == map_entries);
+        CHECK(state.growths == 0);
+        CHECK(state.buckets == sizing::buckets_for(map_entries, sizing::default_load_factor));
+    }
 
     std::filesystem::remove(file);
 }
@@ -488,7 +559,7 @@ TEST_CASE("load: a file without a chunk directory lets the node map grow while i
     zelph::io::OutputCollector  collector;
     zelph::console::Interactive interactive(collector.sink());
     const std::size_t           buckets_before = interactive.graph()->node_map_state().buckets;
-    interactive.process(".load " + path.string());
+    interactive.process(".load \"" + path.string() + "\"");
     std::filesystem::remove(path);
 
     const auto state = interactive.graph()->node_map_state();

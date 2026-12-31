@@ -122,21 +122,36 @@ namespace zelph::network
         // --- Implemented in zelph_persistence.cpp ---
 
 #ifndef __EMSCRIPTEN__
-        std::string        pidx_path(const Node predicate) const;
-        bool               try_load_pidx(const Node predicate, std::vector<IndexPair>& out) const;
-        void               try_save_pidx(const Node predicate, const std::vector<IndexPair>& pairs) const;
-        static void        validate_chunk_selector(const detail::chunk_selector& selection, uint32_t chunkCount, const char* label);
-        void               clear_loaded_state();
-        void               loadSmallData(const ZelphImpl::Reader& impl);
-        void               loadLeftRightChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t leftChunkCount, uint32_t rightChunkCount, const detail::chunk_selector* leftSelection = nullptr, const detail::chunk_selector* rightSelection = nullptr);
-        void               loadNameOfNodeChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t nameOfNodeChunkCount, const detail::chunk_selector* selection = nullptr);
-        void               loadNodeOfNameChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t nodeOfNameChunkCount, const detail::chunk_selector* selection = nullptr);
-        void               loadAnnotationChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t annotationChunkCount);
-        void               loadLeftRightChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection, const char* which_name, uint32_t section_count);
-        void               loadNameOfNodeChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection);
-        void               loadNodeOfNameChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection);
-        void               loadFromManifest(const std::string& manifest_path, const Zelph::BinChunkSelection& selection, const std::string& shard_root, const std::string& bin_path_hint, const bool skip_payload);
-        void               saveToFile(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep = nullptr) const;
+        std::string pidx_path(const Node predicate) const;
+        bool        try_load_pidx(const Node predicate, std::vector<IndexPair>& out) const;
+        void        try_save_pidx(const Node predicate, const std::vector<IndexPair>& pairs) const;
+        static void validate_chunk_selector(const detail::chunk_selector& selection, uint32_t chunkCount, const char* label, bool listed_by_manifest = false);
+        void        clear_loaded_state();
+        void        loadSmallData(const ZelphImpl::Reader& impl);
+        void        loadLeftRightChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t leftChunkCount, uint32_t rightChunkCount, const detail::chunk_selector* leftSelection = nullptr, const detail::chunk_selector* rightSelection = nullptr);
+        void        loadNameOfNodeChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t nameOfNodeChunkCount, const detail::chunk_selector* selection = nullptr);
+        void        loadNodeOfNameChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t nodeOfNameChunkCount, const detail::chunk_selector* selection = nullptr);
+        void        loadAnnotationChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t annotationChunkCount);
+        static void skipAnnotationChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t annotationChunkCount);
+        void        loadValueChunk(const ValueChunk::Reader& chunk);
+        void        loadValueChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, uint32_t valueChunkCount, const detail::chunk_selector* selection = nullptr);
+        void        loadValueChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection);
+        void        report_loaded_values() const;
+        void        loadLeftRightChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection, const char* which_name, uint32_t section_count);
+        void        loadNameOfNodeChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection);
+        void        loadNodeOfNameChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection);
+        void        loadFromManifest(const std::string& manifest_path, const Zelph::BinChunkSelection& selection, const std::string& shard_root, const std::string& bin_path_hint, const bool skip_payload);
+        void        saveToFile(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep = nullptr) const;
+
+        // What a save writes of the value store: the literal counter for
+        // the header, and the layout of the value section.
+        struct ValuePlan
+        {
+            std::uint64_t           counter{0};
+            ValueStore::SectionPlan section;
+        };
+        ValuePlan          plan_value_section(const ankerl::unordered_dense::set<Node>* keep) const;
+        void               refuse_textless_save(const std::string& filename, const ankerl::unordered_dense::set<Node>* keep) const;
         static std::string read_error_text(const std::string& filename, const kj::Exception& e, const bool state_discarded);
         static std::string discarded_text(const std::string& message);
         static void        rethrow_load_failure(const bool state_discarded);
@@ -438,9 +453,12 @@ namespace zelph::network
         // such a graph may name a node that the graph does not hold, thus
         // the ids of the nodes it holds do not say that none of them holds
         // a variable, which a load and a save inquire about
-        // (Zelph::note_loaded_kinds, saveToFile). Set when a load discards
-        // the graph (clear_loaded_state), and cleared exclusively when a
-        // whole-file load concludes.
+        // (Zelph::note_loaded_kinds, saveToFile). Likewise a statement of it
+        // may name a value node of which the graph holds neither the
+        // adjacency nor the text, and a save reads the statements for such
+        // a node (refuse_textless_save). Set when a load discards the graph
+        // (clear_loaded_state), and cleared exclusively when a whole-file
+        // load concludes.
         bool _loaded_view{false};
         // The predicates for which a ground fact containing multiple objects
         // may exist (Zelph::may_hold_wider_statements). fact() marks the
@@ -709,6 +727,8 @@ namespace zelph::network
         Node                      _pidx_node_count{0};
         Node                      _pidx_last{0};
         Node                      _pidx_last_var{0};
+        std::uint64_t             _pidx_literal_counter{0};
+        std::uint64_t             _pidx_value_node_count{0};
         mutable std::atomic<bool> _pidx_io_enabled{false};
         // The predicates written since the whole-file load that enabled the
         // sidecars: their sidecars represent the graph as it existed at load

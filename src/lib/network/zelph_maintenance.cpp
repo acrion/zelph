@@ -3500,6 +3500,7 @@ void Zelph::load_from_file(const std::string& filename) const
     catch (...)
     {
         const bool discarded = graph_epoch() != epoch;
+        if (discarded) _pImpl->note_refused_load();
         adopt_loaded_graph(epoch);
         Impl::rethrow_load_failure(discarded);
     }
@@ -3658,6 +3659,7 @@ void Zelph::load_from_file(const std::string& filename, const BinChunkSelection&
     catch (...)
     {
         const bool discarded = graph_epoch() != epoch;
+        if (discarded) _pImpl->note_refused_load();
         adopt_loaded_graph(epoch);
         Impl::rethrow_load_failure(discarded);
     }
@@ -3680,6 +3682,7 @@ void Zelph::load_from_manifest(const std::string&       manifest_path,
     catch (...)
     {
         const bool discarded = graph_epoch() != epoch;
+        if (discarded) _pImpl->note_refused_load();
         adopt_loaded_graph(epoch);
         Impl::rethrow_load_failure(discarded);
     }

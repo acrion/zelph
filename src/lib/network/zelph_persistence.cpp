@@ -218,11 +218,46 @@ namespace
         compare(manifest.right, FileSection::RIGHT);
         compare(manifest.name_of_node, FileSection::NAME_OF_NODE);
         compare(manifest.node_of_name, FileSection::NODE_OF_NAME);
+        compare(manifest.values, FileSection::VALUES);
         return deviations;
     }
 
     // A load reads a section in its entirety when its selection is null.
     constexpr const detail::chunk_selector* whole_section = nullptr;
+
+    // The entries of each chunk of an adjacency section that go into the
+    // node map, which a load reserves the map for: those the directory
+    // records, less the value nodes, which stand last in the section and
+    // are as many as the value section has entries
+    // (node_map_sizing::without_value_nodes).
+    std::vector<std::uint64_t> map_entries(const zelph::io::ChunkDirectory& directory, const FileSection section)
+    {
+        std::uint64_t values = 0;
+        for (const std::uint64_t entries : directory.entries(FileSection::VALUES))
+            values += entries;
+        return node_map_sizing::without_value_nodes(directory.entries(section), values);
+    }
+
+    // The values held by the chunks of the value section that a load reads,
+    // as the directory records them: what the load reserves the content
+    // index of the value store for.
+    std::uint64_t value_entries(const zelph::io::ChunkDirectory& directory, const detail::chunk_selector* const selected)
+    {
+        std::uint64_t               values  = 0;
+        const std::vector<uint64_t> entries = directory.entries(FileSection::VALUES);
+        for (std::size_t chunk = 0; chunk < entries.size(); ++chunk)
+        {
+            if (selected == nullptr || selected->count(static_cast<std::uint32_t>(chunk)) == 1) values += entries[chunk];
+        }
+        return values;
+    }
+
+    // How a load refuses a chunk of the value section whose content it
+    // cannot take.
+    std::runtime_error value_chunk_refusal(const std::uint32_t index, const std::string& reason)
+    {
+        return std::runtime_error("The file holds " + zelph::io::chunk_name(static_cast<std::uint16_t>(FileSection::VALUES), index) + " in a form that cannot be loaded: " + reason);
+    }
 }
 #endif
 
@@ -253,7 +288,9 @@ bool Zelph::Impl::try_load_pidx(const Node predicate, std::vector<IndexPair>& ou
             && h.predicate == predicate
             && h.node_count == _pidx_node_count
             && h.last == _pidx_last
-            && h.last_var == _pidx_last_var)
+            && h.last_var == _pidx_last_var
+            && h.literal_counter == _pidx_literal_counter
+            && h.value_node_count == _pidx_value_node_count)
         {
             out.resize(h.pair_count);
             ok = h.pair_count == 0
@@ -295,12 +332,14 @@ void Zelph::Impl::try_save_pidx(const Node predicate, const std::vector<IndexPai
 
     detail::PidxHeader h{};
     std::memcpy(h.magic, "ZPIX", 4);
-    h.version    = detail::pidx_version;
-    h.predicate  = predicate;
-    h.node_count = _pidx_node_count;
-    h.last       = _pidx_last;
-    h.last_var   = _pidx_last_var;
-    h.pair_count = pairs.size();
+    h.version          = detail::pidx_version;
+    h.predicate        = predicate;
+    h.node_count       = _pidx_node_count;
+    h.last             = _pidx_last;
+    h.last_var         = _pidx_last_var;
+    h.literal_counter  = _pidx_literal_counter;
+    h.value_node_count = _pidx_value_node_count;
+    h.pair_count       = pairs.size();
 
     const bool ok = fwrite(&h, sizeof(h), 1, file) == 1
                  && (pairs.empty()
@@ -321,7 +360,11 @@ void Zelph::Impl::try_save_pidx(const Node predicate, const std::vector<IndexPai
 #endif
 
 #ifndef __EMSCRIPTEN__
-void Zelph::Impl::validate_chunk_selector(const detail::chunk_selector& selection, uint32_t chunkCount, const char* label)
+// `listed_by_manifest` says where `chunkCount` comes from: a load through a
+// manifest reads the chunks that the manifest lists, which may be fewer than
+// the .bin holds, down to none of a section, and the refusal names the
+// manifest then and not the file.
+void Zelph::Impl::validate_chunk_selector(const detail::chunk_selector& selection, uint32_t chunkCount, const char* label, const bool listed_by_manifest)
 {
     for (uint32_t index : selection)
     {
@@ -331,9 +374,10 @@ void Zelph::Impl::validate_chunk_selector(const detail::chunk_selector& selectio
                                      + label
                                      + " chunk "
                                      + std::to_string(index)
-                                     + " but the file only has "
+                                     + (listed_by_manifest ? " but the manifest only lists " : " but the file only has ")
                                      + std::to_string(chunkCount)
-                                     + " chunks");
+                                     + " chunks"
+                                     + (listed_by_manifest ? " of that section" : ""));
         }
     }
 }
@@ -432,6 +476,14 @@ void Zelph::Impl::loadSmallData(const ZelphImpl::Reader& impl)
     _last     = impl.getLast();
     _last_var = impl.getLastVar();
 
+    // The literal counter of the file bounds the ids of its value nodes,
+    // and the loaded network numbers its own from it. Until the load has
+    // read every chunk of the value section, the graph lacks texts of the
+    // file, and no value node is created in it. The counter itself is
+    // taken as the header gives it: nothing in the file says what it ought
+    // to be.
+    begin_value_load(impl.getLiteralCounter(), impl.getValueChunkCount());
+
     // The session that saved the network recorded the predicates for which
     // it might hold a fact involving multiple objects, and the file
     // preserves that record. Absent this knowledge, each load presumed such
@@ -529,7 +581,7 @@ void Zelph::Impl::loadLeftRightChunks(kj::BufferedInputStream& bufferedInput, co
             }
         }
     #ifndef NDEBUG
-        io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Loaded left chunk " << chunkIdx + 1 << "/" << leftChunkCount << ", current left size=" << _nodes.size() - _absent_left;
+        io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Loaded left chunk " << chunkIdx + 1 << "/" << leftChunkCount << ", current left size=" << _nodes.size() + _value_nodes_live - _absent_left;
     #else
         io::OutputStream(_output, io::OutputChannel::Diagnostic, false) << "." << std::flush;
     #endif
@@ -560,7 +612,7 @@ void Zelph::Impl::loadLeftRightChunks(kj::BufferedInputStream& bufferedInput, co
             }
         }
     #ifndef NDEBUG
-        io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Loaded right chunk " << chunkIdx + 1 << "/" << rightChunkCount << ", current right size=" << _nodes.size() - _absent_right;
+        io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Loaded right chunk " << chunkIdx + 1 << "/" << rightChunkCount << ", current right size=" << _nodes.size() + _value_nodes_live - _absent_right;
     #else
         io::OutputStream(_output, io::OutputChannel::Diagnostic, false) << "." << std::flush;
     #endif
@@ -686,6 +738,171 @@ void Zelph::Impl::loadAnnotationChunks(kj::BufferedInputStream& bufferedInput, c
 #endif
 
 #ifndef __EMSCRIPTEN__
+// Reads past the annotation chunks, which a partial load leaves out, to the
+// value section behind them: the stream is sequential.
+void Zelph::Impl::skipAnnotationChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, const uint32_t annotationChunkCount)
+{
+    for (uint32_t i = 0; i < annotationChunkCount; ++i)
+    {
+        ::capnp::PackedMessageReader chunkMessage(bufferedInput, options);
+    }
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
+// Enters the values of one chunk of the value section into the value store,
+// each under the id the file holds for it, which keeps the statements over
+// it valid: the adjacency sections name the node by that id. The content
+// index is not in the file and is built here, value by value.
+//
+// The chunk is held to what a save writes, since the numbers it gives are
+// positions: in the text of the chunk, among its tags, and, through the
+// sequence number of a node, in the records of the store. A chunk that says
+// otherwise is refused, and it is refused as a whole, before its first value
+// is entered: a chunk that fails on its last number leaves the store without
+// any of its values, where a value entered ahead of the check would stand
+// there with the text that a wrong number gave it. What only the store can
+// tell is refused while the values are entered, and leaves those before it:
+// a node the store already holds a value for, a literal that another node
+// holds, a table or a text that the store has no room for.
+void Zelph::Impl::loadValueChunk(const ValueChunk::Reader& chunk)
+{
+    const uint32_t index   = chunk.getChunkIndex();
+    const auto     refusal = [index](const std::string& reason)
+    { return value_chunk_refusal(index, reason); };
+
+    const auto             nodes = chunk.getNodes();
+    const auto             ends  = chunk.getEnds();
+    const auto             text  = chunk.getText();
+    const auto             tags  = chunk.getTags();
+    const auto             tagOf = chunk.getTagIndex();
+    const std::string_view datatype(chunk.getDatatype().cStr(), chunk.getDatatype().size());
+    const bool             tagged = datatype == ValueStore::lang_string;
+
+    if (datatype.empty()) throw refusal("it names no datatype");
+    if (nodes.size() > serialization::chunk_entries)
+        throw refusal("it holds " + std::to_string(nodes.size()) + " values, more than a chunk holds (" + std::to_string(serialization::chunk_entries) + ")");
+    if (text.size() > serialization::value_chunk_text_bytes)
+        throw refusal("it holds " + std::to_string(text.size()) + " bytes of lexical forms, more than a chunk holds (" + std::to_string(serialization::value_chunk_text_bytes) + ")");
+    if (ends.size() != nodes.size())
+        throw refusal("it holds " + std::to_string(nodes.size()) + " nodes and the ends of " + std::to_string(ends.size()) + " lexical forms");
+    if (tagged && tagOf.size() != nodes.size())
+        throw refusal("its values are language-tagged strings, and it names the tags of " + std::to_string(tagOf.size()) + " of its " + std::to_string(nodes.size()) + " nodes");
+    if (!tagged && (tags.size() != 0 || tagOf.size() != 0))
+        throw refusal("it holds language tags, which only a chunk of the datatype <" + std::string(ValueStore::lang_string) + "> does");
+
+    for (const auto tag : tags)
+    {
+        const std::string_view written(tag.cStr(), tag.size());
+        if (written.empty() || std::any_of(written.begin(), written.end(), [](const char c)
+                                           { return c >= 'A' && c <= 'Z'; }))
+            throw refusal("the language tag \"" + std::string(written) + "\" is not one a value node keeps, which is in lowercase and not empty");
+    }
+
+    std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+    {
+        const std::uint64_t counter  = _values.counter();
+        std::uint64_t       begin    = 0;
+        Node                previous = 0;
+        for (::capnp::uint i = 0; i < nodes.size(); ++i)
+        {
+            const Node id = nodes[i];
+            if (!is_literal(id)) throw refusal("it holds node " + std::to_string(id) + ", whose id is not of the class of value nodes");
+            if ((id & ValueStore::id_payload) >= counter)
+                throw refusal("it holds node " + std::to_string(id) + " with the sequence number " + std::to_string(id & ValueStore::id_payload) + ", but the header gives "
+                              + std::to_string(counter) + " as the literal counter, below which every value node of a file lies");
+            if (i != 0 && id <= previous) throw refusal("node " + std::to_string(id) + " does not follow node " + std::to_string(previous) + " in ascending order");
+            previous = id;
+
+            const std::uint64_t end = ends[i];
+            if (end < begin || end > text.size())
+                throw refusal("the lexical form of node " + std::to_string(id) + " ends at byte " + std::to_string(end) + " of a text of " + std::to_string(text.size())
+                              + " bytes, and the one before it at byte " + std::to_string(begin));
+            begin = end;
+
+            if (tagged && tagOf[i] >= tags.size())
+                throw refusal("node " + std::to_string(id) + " names tag " + std::to_string(tagOf[i]) + " of the " + std::to_string(tags.size()) + " the chunk holds");
+        }
+        if (begin != text.size())
+            throw refusal("its text has " + std::to_string(text.size()) + " bytes, and its lexical forms end at byte " + std::to_string(begin));
+    }
+
+    try
+    {
+        const std::uint32_t datatype_index = _values.datatype_index(datatype);
+
+        std::vector<std::uint32_t> tag_indices;
+        tag_indices.reserve(tags.size());
+        for (const auto tag : tags)
+            tag_indices.push_back(_values.tag_index(std::string_view(tag.cStr(), tag.size())));
+
+        std::uint64_t begin = 0;
+        for (::capnp::uint i = 0; i < nodes.size(); ++i)
+        {
+            const std::uint64_t end = ends[i];
+            load_value(nodes[i], datatype_index, tagged ? tag_indices[tagOf[i]] : 0, std::string_view(reinterpret_cast<const char*>(text.begin()) + begin, static_cast<std::size_t>(end - begin)));
+            begin = end;
+        }
+    }
+    catch (const std::logic_error& e)
+    {
+        // What the store refuses: a second value for a node, a literal that
+        // another node holds, a literal beyond one of its bounds.
+        throw refusal(e.what());
+    }
+    value_chunk_read();
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
+// Read by a whole-file load behind the annotations, and by a partial load as
+// far as its selection asks for the section. A chunk that is not selected is
+// read past, as in every section.
+void Zelph::Impl::loadValueChunks(kj::BufferedInputStream& bufferedInput, const ::capnp::ReaderOptions& options, const uint32_t valueChunkCount, const detail::chunk_selector* const selection)
+{
+    for (uint32_t i = 0; i < valueChunkCount; ++i)
+    {
+        ::capnp::PackedMessageReader chunkMessage(bufferedInput, options);
+        const auto                   chunk = chunkMessage.getRoot<ValueChunk>();
+        if (chunk.getChunkIndex() != i)
+            throw value_chunk_refusal(i, "it gives " + std::to_string(chunk.getChunkIndex()) + " as its index, and the chunks of a section stand in the order of their indices");
+        if (selection == nullptr || selection->count(i) == 1) loadValueChunk(chunk);
+    #ifndef NDEBUG
+        io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Loaded values chunk " << i + 1 << "/" << valueChunkCount;
+    #else
+        io::OutputStream(_output, io::OutputChannel::Diagnostic, false) << "." << std::flush;
+    #endif
+    }
+    #ifdef NDEBUG
+    if (valueChunkCount != 0) io::OutputStream(_output, io::OutputChannel::Diagnostic, false) << std::endl;
+    #endif
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
+// What a load says about the value nodes it left without their text: those
+// whose adjacency it read and whose value it did not, because it left their
+// chunk of the value section out, or because no chunk of the file holds a
+// value for them. They print as a form that reads back as nothing, no value
+// node is created beside them (Network::ValueGap), and no save writes them.
+// A statement of a view may name further value nodes, whose adjacency stands
+// in a chunk that the load left out. They print the same and are not
+// counted here: a load does not look at the ids among the neighbours, and a
+// save that would write one does (refuse_textless_save).
+void Zelph::Impl::report_loaded_values() const
+{
+    const ValueSection section = value_section();
+    if (section.textless == 0) return;
+    io::OutputStream line(_output, io::OutputChannel::Diagnostic, true);
+    line << "Value nodes without their texts: " << section.textless;
+    if (section.chunks_read != section.chunks_in_file)
+        line << " (the load read " << section.chunks_read << " of the " << section.chunks_in_file << (section.chunks_in_file == 1 ? " chunk" : " chunks") << " of the value section)";
+    else
+        line << " (the value section of the file holds no value for them)";
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
 void Zelph::Impl::loadLeftRightChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection, const char* which_name, uint32_t section_count)
 {
     FILE* file = detail::open_file_or_throw(source_path);
@@ -735,7 +952,7 @@ void Zelph::Impl::loadLeftRightChunkFromPath(const std::string& source_path, uin
     #ifndef NDEBUG
         io::OutputStream(_output, io::OutputChannel::Diagnostic, true)
             << "Loaded " << which_name << " chunk " << chunk_index + 1 << "/" << section_count
-            << ", current size=" << _nodes.size() - (std::string_view(which_name) == "left" ? _absent_left : _absent_right);
+            << ", current size=" << _nodes.size() + _value_nodes_live - (std::string_view(which_name) == "left" ? _absent_left : _absent_right);
     #else
         io::OutputStream(_output, io::OutputChannel::Diagnostic, false) << "." << std::flush;
     #endif
@@ -858,6 +1075,35 @@ void Zelph::Impl::loadNodeOfNameChunkFromPath(const std::string& source_path, ui
 #endif
 
 #ifndef __EMSCRIPTEN__
+void Zelph::Impl::loadValueChunkFromPath(const std::string& source_path, uint64_t source_offset, const detail::chunk_selector* selection)
+{
+    FILE* file = detail::open_file_or_throw(source_path);
+    try
+    {
+        detail::seek_offset_or_throw(file, source_offset);
+
+        ::capnp::ReaderOptions options;
+        options.traversalLimitInWords = 1ULL << 32;
+        options.nestingLimit          = 128;
+
+        kj::FdInputStream              raw_input(fileno(file));
+        kj::BufferedInputStreamWrapper buffered_input(raw_input);
+        ::capnp::PackedMessageReader   chunk_message(buffered_input, options);
+        const auto                     chunk = chunk_message.getRoot<ValueChunk>();
+
+        if (selection == nullptr || selection->count(chunk.getChunkIndex()) == 1) loadValueChunk(chunk);
+
+        fclose(file);
+    }
+    catch (...)
+    {
+        fclose(file);
+        throw;
+    }
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
 void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph::BinChunkSelection& selection, const std::string& shard_root, const std::string& bin_path_hint, const bool skip_payload)
 {
     std::string local_manifest_path = manifest_path;
@@ -878,6 +1124,7 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
     const uint32_t rightChunkCount      = static_cast<uint32_t>(manifest_description.right.chunks.size());
     const uint32_t nameOfNodeChunkCount = static_cast<uint32_t>(manifest_description.name_of_node.chunks.size());
     const uint32_t nodeOfNameChunkCount = static_cast<uint32_t>(manifest_description.node_of_name.chunks.size());
+    const uint32_t valueChunkCount      = static_cast<uint32_t>(manifest_description.values.chunks.size());
 
     detail::RouteSelectionResolution routed_selection;
     const bool                       route_requested = selection.route_nodes_explicit || selection.route_name_explicit;
@@ -890,11 +1137,17 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
     const bool right_explicit        = selection.right_explicit || route_requested;
     const bool name_of_node_explicit = selection.name_of_node_explicit || route_requested;
     const bool node_of_name_explicit = selection.node_of_name_explicit || route_requested;
+    // A route names the chunks of a node in the sections above, and none of
+    // the value section: with a route, the load reads the value chunks that
+    // `values=` names, as it reads only the routed chunks of every other
+    // section.
+    const bool values_explicit = selection.values_explicit || route_requested;
 
     auto leftSelection       = detail::normalize_chunk_selector(selection.left, leftChunkCount, left_explicit);
     auto rightSelection      = detail::normalize_chunk_selector(selection.right, rightChunkCount, right_explicit);
     auto nameOfNodeSelection = detail::normalize_chunk_selector(selection.nameOfNode, nameOfNodeChunkCount, name_of_node_explicit);
     auto nodeOfNameSelection = detail::normalize_chunk_selector(selection.nodeOfName, nodeOfNameChunkCount, node_of_name_explicit);
+    auto valuesSelection     = detail::normalize_chunk_selector(selection.values, valueChunkCount, values_explicit);
 
     leftSelection.insert(routed_selection.left.begin(), routed_selection.left.end());
     rightSelection.insert(routed_selection.right.begin(), routed_selection.right.end());
@@ -905,20 +1158,21 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
     const detail::chunk_selector* rightSelectionPtr      = right_explicit ? &rightSelection : nullptr;
     const detail::chunk_selector* nameOfNodeSelectionPtr = name_of_node_explicit ? &nameOfNodeSelection : nullptr;
     const detail::chunk_selector* nodeOfNameSelectionPtr = node_of_name_explicit ? &nodeOfNameSelection : nullptr;
+    const detail::chunk_selector* valuesSelectionPtr     = values_explicit ? &valuesSelection : nullptr;
 
     const size_t requestedLeftChunks       = left_explicit ? leftSelection.size() : leftChunkCount;
     const size_t requestedRightChunks      = right_explicit ? rightSelection.size() : rightChunkCount;
     const size_t requestedNameOfNodeChunks = name_of_node_explicit ? nameOfNodeSelection.size() : nameOfNodeChunkCount;
     const size_t requestedNodeOfNameChunks = node_of_name_explicit ? nodeOfNameSelection.size() : nodeOfNameChunkCount;
+    const size_t requestedValueChunks      = values_explicit ? valuesSelection.size() : valueChunkCount;
 
-    validate_chunk_selector(leftSelection, leftChunkCount, "left");
-    validate_chunk_selector(rightSelection, rightChunkCount, "right");
-    validate_chunk_selector(nameOfNodeSelection,
-                            nameOfNodeChunkCount,
-                            "nameOfNode");
-    validate_chunk_selector(nodeOfNameSelection,
-                            nodeOfNameChunkCount,
-                            "nodeOfName");
+    // Each count is that of the chunks the manifest lists of its section.
+    constexpr bool listed_by_manifest = true;
+    validate_chunk_selector(leftSelection, leftChunkCount, "left", listed_by_manifest);
+    validate_chunk_selector(rightSelection, rightChunkCount, "right", listed_by_manifest);
+    validate_chunk_selector(nameOfNodeSelection, nameOfNodeChunkCount, "nameOfNode", listed_by_manifest);
+    validate_chunk_selector(nodeOfNameSelection, nodeOfNameChunkCount, "nodeOfName", listed_by_manifest);
+    validate_chunk_selector(valuesSelection, valueChunkCount, "values", listed_by_manifest);
 
     bool        header_is_remote   = detail::is_hf_uri(header_source);
     std::string header_source_path = header_source;
@@ -964,7 +1218,8 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
                                { return is_read(selected, ref) && !read_from_shard(manifest_description, ref); });
         };
         if (reads_bin(manifest_description.left, leftSelectionPtr) || reads_bin(manifest_description.right, rightSelectionPtr)
-            || reads_bin(manifest_description.name_of_node, nameOfNodeSelectionPtr) || reads_bin(manifest_description.node_of_name, nodeOfNameSelectionPtr))
+            || reads_bin(manifest_description.name_of_node, nameOfNodeSelectionPtr) || reads_bin(manifest_description.node_of_name, nodeOfNameSelectionPtr)
+            || reads_bin(manifest_description.values, valuesSelectionPtr))
         {
             throw std::runtime_error("Refused to load '" + manifest_path + "': it reads chunks at their offsets in '" + header_source_path
                                      + "', which is not a regular file and cannot be sought");
@@ -1071,13 +1326,20 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
                                   std::memory_order_relaxed);
     loadSmallData(impl);
 
-    io::OutputStream(_output, io::OutputChannel::Diagnostic, true)
-        << "Partial loading from manifest: left chunks=" << requestedLeftChunks << "/"
-        << leftChunkCount << ", right chunks=" << requestedRightChunks << "/"
-        << rightChunkCount << ", nameOfNode chunks=" << requestedNameOfNodeChunks << "/"
-        << nameOfNodeChunkCount << ", nodeOfName chunks=" << requestedNodeOfNameChunks << "/"
-        << nodeOfNameChunkCount << ", route_requested=" << (route_requested ? "true" : "false")
-        << ", skip_payload=" << (skip_payload ? "true" : "false");
+    {
+        // A network without value nodes has no value section, and the line
+        // names the section only for one that has: the chunks the manifest
+        // lists of it, and those the header of the .bin declares.
+        io::OutputStream line(_output, io::OutputChannel::Diagnostic, true);
+        line << "Partial loading from manifest: left chunks=" << requestedLeftChunks << "/"
+             << leftChunkCount << ", right chunks=" << requestedRightChunks << "/"
+             << rightChunkCount << ", nameOfNode chunks=" << requestedNameOfNodeChunks << "/"
+             << nameOfNodeChunkCount << ", nodeOfName chunks=" << requestedNodeOfNameChunks << "/"
+             << nodeOfNameChunkCount;
+        if (impl.getValueChunkCount() != 0) line << ", value chunks=" << requestedValueChunks << "/" << impl.getValueChunkCount();
+        line << ", route_requested=" << (route_requested ? "true" : "false")
+             << ", skip_payload=" << (skip_payload ? "true" : "false");
+    }
 
     if (skip_payload)
     {
@@ -1100,9 +1362,14 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
             }
             return chunks;
         };
-        const detail::chunk_selector leftRead  = read(manifest_description.left, leftSelectionPtr);
-        const detail::chunk_selector rightRead = read(manifest_description.right, rightSelectionPtr);
-        reserve_for_load(node_map_sizing::load_reserve(directory->entries(FileSection::LEFT), directory->entries(FileSection::RIGHT), &leftRead, &rightRead));
+        const detail::chunk_selector leftRead   = read(manifest_description.left, leftSelectionPtr);
+        const detail::chunk_selector rightRead  = read(manifest_description.right, rightSelectionPtr);
+        const detail::chunk_selector valuesRead = read(manifest_description.values, valuesSelectionPtr);
+        reserve_for_load(node_map_sizing::load_reserve(map_entries(*directory, FileSection::LEFT), map_entries(*directory, FileSection::RIGHT), &leftRead, &rightRead));
+        // The content index of the value store, for the values of the
+        // chunks read.
+        std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+        _values.reserve(value_entries(*directory, &valuesRead));
     }
 
     // Where one chunk is read from. A sharded reference is looked up
@@ -1276,6 +1543,34 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
         }
     }
 
+    // The value section, as far as the manifest lists it and the selection
+    // asks for it. Behind the adjacency, as in the file: the load counts the
+    // value nodes it leaves without their text.
+    if (valuesSelectionPtr == nullptr || !valuesSelection.empty())
+    {
+        for (const auto& ref : manifest_description.values.chunks)
+        {
+            if (valuesSelectionPtr != nullptr && valuesSelection.count(ref.chunk_index) != 1) continue;
+
+            const bool        is_sharded_ref   = (manifest_description.is_v2 || manifest_description.is_v3) && !ref.object_path.empty();
+            const uint64_t    source_offset    = is_sharded_ref ? 0 : (ref.has_source_offset ? ref.source_offset : 0);
+            const uint64_t    read_chunk_start = is_sharded_ref ? 0 : (header_is_remote ? 0 : source_offset);
+            const std::string source_file =
+                chunk_source_path(ref, is_sharded_ref, source_offset, "values-" + std::to_string(ref.chunk_index));
+
+            try
+            {
+                loadValueChunkFromPath(source_file, read_chunk_start, valuesSelectionPtr);
+            }
+            catch (const std::exception& ex)
+            {
+                chunk_failed(FileSection::VALUES, ref, is_sharded_ref, source_offset, source_file, ex);
+                return;
+            }
+        }
+    }
+    report_loaded_values();
+
     io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "String pool size after partial load: " << _string_pool.size();
 
     // The route index is a sidecar written by the emitter, and the
@@ -1333,6 +1628,98 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
 #endif
 
 #ifndef __EMSCRIPTEN__
+// What a save writes of the value store: the literal counter, and the value
+// section for the whole store or for the value nodes that `keep` selects
+// (ValueStore::plan_section), with the two bounds of a chunk. The store
+// takes no lexical form longer than the text of a chunk, so every value has
+// a chunk that holds it.
+Zelph::Impl::ValuePlan Zelph::Impl::plan_value_section(const ankerl::unordered_dense::set<Node>* const keep) const
+{
+    ValuePlan plan;
+    // A network that never held a value node leaves the store untouched.
+    if (!_values_awake.load(std::memory_order_acquire)) return plan;
+
+    std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+    plan.counter = _values.counter();
+    plan.section = _values.plan_section(serialization::chunk_entries, serialization::value_chunk_text_bytes, [keep](const std::uint64_t sequence)
+                                        { return keep == nullptr || keep->find(ValueStore::id_class | static_cast<Node>(sequence)) != keep->end(); });
+    return plan;
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
+// Refuses a save that would write a value node without its text: one whose
+// literal the graph does not hold, as a load leaves it that did not read the
+// value of the node (Network::ValueGap). The file would name the node in its
+// adjacency and hold no value for it, and it would load as a whole network,
+// in which nothing says that a literal of the first file is missing: the
+// literal would get a second node there. A filtered save is refused for the
+// nodes it keeps, so one that keeps none of them writes.
+//
+// A save writes the id of a value node as the node of an entry and as a
+// neighbour in the entries of the statements over it, and the graph may hold
+// the statements without the node: the value nodes stand last in both
+// adjacency sections, so of a file with more than a million nodes a view of
+// the first chunks holds statements over value nodes and neither their
+// adjacency nor their texts. The entries without a text are counted as they
+// come and go. The statements are read here, and only in a graph that a load
+// left incomplete: one that holds a part of its file (_loaded_view), or an
+// entry without its text. A save of any other graph goes on after a look at
+// two counts and a flag. A statement of such a graph names no value node
+// without its entry, unless a whole load read it that way, from a file that
+// an engine without value nodes saved out of a view like the one above: a
+// load takes the neighbours of a node as they stand, and so does the save.
+void Zelph::Impl::refuse_textless_save(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep) const
+{
+    std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
+    const std::size_t                   entries = _value_nodes_live - _value_nodes_with_text;
+    if (entries == 0 && !_loaded_view) return;
+
+    std::shared_lock<std::shared_mutex> lock_right(_smtx_right);
+    std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+
+    const auto lacks_text = [this](const Node nd)
+    { return is_literal(nd) && !_values.holds(nd); };
+
+    std::size_t textless = 0;
+    if (keep != nullptr)
+    {
+        // A filtered save writes no id that `keep` does not hold, neither as
+        // a node nor as a neighbour, and a value node is kept for the sake
+        // of a statement that names it, whether or not the graph holds the
+        // node.
+        textless = static_cast<std::size_t>(std::count_if(keep->begin(), keep->end(), lacks_text));
+    }
+    else
+    {
+        // The value nodes that have no entry, each of them once however many
+        // statements name it. The entry of a statement, whose id is a hash,
+        // is the only one that has a value node among its neighbours; both
+        // its sides are read, since a view may hold one of them alone.
+        ankerl::unordered_dense::set<Node> named;
+        for (const auto& [nd, entry] : _nodes)
+        {
+            if (!is_hash(nd)) continue;
+            for (const adjacency_set* const side : {&entry.left, &entry.right})
+            {
+                for (const Node neighbour : *side)
+                {
+                    if (lacks_text(neighbour) && value_entry(neighbour) == nullptr) named.insert(neighbour);
+                }
+            }
+        }
+        textless = entries + named.size();
+    }
+    if (textless == 0) return;
+
+    throw std::runtime_error("Refused to save to '" + filename + "': the save would write " + std::to_string(textless)
+                             + (textless == 1 ? " value node without its text" : " value nodes without their texts") + ", since " + textless_reason_locked(textless)
+                             + ". A file holds the text of each of its value nodes: one that lacked a text would load as a whole network, in which the literal of that "
+                               "node could get a second node.");
+}
+#endif
+
+#ifndef __EMSCRIPTEN__
 // Write the network, or the part of it that `keep` selects.
 //
 // A filtered save produces a smaller network that is complete in
@@ -1342,16 +1729,6 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
 // dropped nodes, which is what keeps the result loadable.
 void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep) const
 {
-    // A file holds the nodes and their statements, and not the value store:
-    // written from a network with value nodes, it would keep their
-    // statements while discarding their lexical forms, datatypes, and tags
-    // without a single word. Such a network is refused before the target is
-    // opened, which would otherwise empty a file that already exists.
-    if (const std::size_t values = literal_count(); values != 0)
-        throw std::runtime_error("Refused to save to '" + filename + "': the network holds " + std::to_string(values) + (values == 1 ? " value node" : " value nodes")
-                                 + " (literals), and a .bin does not store the lexical forms, datatypes and language tags of value nodes yet. "
-                                   "The file would hold their statements without their texts.");
-
     const size_t chunkSize = serialization::chunk_entries;
 
     // See serialization_layout.hpp for why this is sized from the data
@@ -1361,6 +1738,13 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
 
     const auto kept = [keep](const Node nd)
     { return keep == nullptr || keep->find(nd) != keep->end(); };
+
+    // A value node without its text refuses the save while a file that is
+    // already there still has its content. The chunks of the value section
+    // are laid out before the target is opened as well: the header declares
+    // their number.
+    refuse_textless_save(filename, keep);
+    const ValuePlan valuePlan = plan_value_section(keep);
 
     // Number of entries a section contributes under the filter.
     const auto count_kept = [&kept](const auto& map, const size_t unfiltered, const bool filtering)
@@ -1399,7 +1783,11 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         return _weights.size();
     }();
 
-    io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Saving: probabilities size=" << weight_count << ", left size=" << _nodes.size() - _absent_left << ", right size=" << _nodes.size() - _absent_right;
+    // The entries that hold a side, those of the value nodes among them.
+    const size_t leftSize  = _nodes.size() + _value_nodes_live - _absent_left;
+    const size_t rightSize = _nodes.size() + _value_nodes_live - _absent_right;
+
+    io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Saving: probabilities size=" << weight_count << ", left size=" << leftSize << ", right size=" << rightSize;
     io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Saving: name_of_node outer size=" << _name_of_node.size() << ", node_of_name outer size=" << _node_of_name.size();
     io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "Saving: string pool size=" << _string_pool.size();
 
@@ -1459,6 +1847,16 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
     impl.setTemplateIds(_older_rule_literals.empty());
     impl.setNegationConditions(!_older_negations);
     impl.setChunkDirectory(true);
+    // The counter, and not the number of values written: the sequence
+    // number of a value node that is gone is given to no later node, since
+    // a weight, an annotation, or a program that kept the id may still name
+    // it. A filtered save keeps the counter of the network for the same
+    // reason: it writes every weight, whose key is made of the ids of two
+    // nodes, and a value node created in the loaded slice under the number
+    // of one that the slice left behind would take the weight of that
+    // node.
+    impl.setLiteralCounter(valuePlan.counter);
+    impl.setValueChunkCount(static_cast<uint32_t>(valuePlan.section.chunks.size()));
 
     const bool filtering = keep != nullptr;
 
@@ -1668,11 +2066,15 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         {
             if (kept(nd) && !(entry.*side).is_absent()) ++n;
         }
+        for (size_t sequence = 0; sequence < _value_nodes.size(); ++sequence)
+        {
+            if (kept(ValueStore::id_class | static_cast<Node>(sequence)) && !(_value_nodes[sequence].*side).is_absent()) ++n;
+        }
         return n;
     };
 
-    const size_t leftKept  = count_kept_side(&node_entry::left, _nodes.size() - _absent_left);
-    const size_t rightKept = count_kept_side(&node_entry::right, _nodes.size() - _absent_right);
+    const size_t leftKept  = count_kept_side(&node_entry::left, leftSize);
+    const size_t rightKept = count_kept_side(&node_entry::right, rightSize);
 
     size_t leftChunkCount  = (leftKept + chunkSize - 1) / chunkSize;
     size_t rightChunkCount = (rightKept + chunkSize - 1) / chunkSize;
@@ -1710,13 +2112,15 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         right_position,
         name_of_node_position,
         node_of_name_position,
-        annotation_position
+        annotation_position,
+        value_position
     };
     zelph::io::ChunkDirectoryWriter directory({{FileSection::LEFT, leftChunkCount},
                                                {FileSection::RIGHT, rightChunkCount},
                                                {FileSection::NAME_OF_NODE, nameOfNodeChunkTotal},
                                                {FileSection::NODE_OF_NAME, nodeOfNameChunkTotal},
-                                               {FileSection::ANNOTATIONS, annotationChunkCount}});
+                                               {FileSection::ANNOTATIONS, annotationChunkCount},
+                                               {FileSection::VALUES, valuePlan.section.chunks.size()}});
     zelph::io::CountingOutputStream counted(output);
 
     ::capnp::writePackedMessage(counted, mainMessage);
@@ -1730,65 +2134,61 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         directory.record(position, index, {offset, counted.bytes_written() - offset, entries});
     };
 
-    // Chunk the left sides
-    auto leftIt = _nodes.begin();
-    for (size_t chunkIdx = 0; chunkIdx < leftChunkCount; ++chunkIdx)
+    // Chunk one side of the adjacency: the entries of the node map in its
+    // order, then those of the value nodes in the order of their sequence
+    // numbers, each as far as it holds the side and the filter keeps it. The
+    // value nodes come last in both sections, which is what lets a load
+    // leave them out of the reserve of the node map
+    // (node_map_sizing::without_value_nodes).
+    const auto write_side = [&](const DirectoryPosition position, const char* const which, adjacency_set node_entry::* const side, const size_t sideKept, const size_t sideChunkCount)
     {
-        const size_t thisChunkSize = std::min(chunkSize, leftKept - chunkIdx * chunkSize);
-
-        ::capnp::MallocMessageBuilder chunkMessage(firstSegmentWords(thisChunkSize));
-        auto                          chunk = chunkMessage.initRoot<AdjChunk>();
-        chunk.setWhich("left");
-        chunk.setChunkIndex(static_cast<uint32_t>(chunkIdx));
-
-        auto   pairList = chunk.initPairs(thisChunkSize);
-        size_t pIdx     = 0;
-        for (size_t i = 0; i < thisChunkSize; ++i, ++leftIt)
+        auto   mapIt    = _nodes.begin();
+        size_t sequence = 0;
+        // The next entry of the side: the node and its adjacency.
+        const auto next = [&]() -> std::pair<Node, const adjacency_set*>
         {
-            while (leftIt != _nodes.end() && (!kept(leftIt->first) || leftIt->second.left.is_absent()))
-                ++leftIt;
-
-            pairList[pIdx].setNode(leftIt->first);
-            const std::vector<Node> sorted = kept_neighbours(leftIt->second.left);
-            auto                    adj    = pairList[pIdx].initAdj(sorted.size());
-            for (size_t j = 0; j < sorted.size(); ++j)
+            for (; mapIt != _nodes.end(); ++mapIt)
             {
-                adj.set(j, sorted[j]);
+                if (!kept(mapIt->first) || (mapIt->second.*side).is_absent()) continue;
+                const std::pair<Node, const adjacency_set*> entry{mapIt->first, &(mapIt->second.*side)};
+                ++mapIt;
+                return entry;
             }
-            ++pIdx;
-        }
-        write_chunk(left_position, chunkIdx, chunkMessage, thisChunkSize);
-    }
+            for (; sequence < _value_nodes.size(); ++sequence)
+            {
+                const Node value = ValueStore::id_class | static_cast<Node>(sequence);
+                if (!kept(value) || (_value_nodes[sequence].*side).is_absent()) continue;
+                return {value, &(_value_nodes[sequence++].*side)};
+            }
+            throw std::logic_error(std::string("Saving: the ") + which + " section holds fewer entries than were counted for it");
+        };
 
-    // Chunk the right sides
-    auto rightIt = _nodes.begin();
-    for (size_t chunkIdx = 0; chunkIdx < rightChunkCount; ++chunkIdx)
-    {
-        const size_t thisChunkSize = std::min(chunkSize, rightKept - chunkIdx * chunkSize);
-
-        ::capnp::MallocMessageBuilder chunkMessage(firstSegmentWords(thisChunkSize));
-        auto                          chunk = chunkMessage.initRoot<AdjChunk>();
-        chunk.setWhich("right");
-        chunk.setChunkIndex(static_cast<uint32_t>(chunkIdx));
-
-        auto   pairList = chunk.initPairs(thisChunkSize);
-        size_t pIdx     = 0;
-        for (size_t i = 0; i < thisChunkSize; ++i, ++rightIt)
+        for (size_t chunkIdx = 0; chunkIdx < sideChunkCount; ++chunkIdx)
         {
-            while (rightIt != _nodes.end() && (!kept(rightIt->first) || rightIt->second.right.is_absent()))
-                ++rightIt;
+            const size_t thisChunkSize = std::min(chunkSize, sideKept - chunkIdx * chunkSize);
 
-            pairList[pIdx].setNode(rightIt->first);
-            const std::vector<Node> sorted = kept_neighbours(rightIt->second.right);
-            auto                    adj    = pairList[pIdx].initAdj(sorted.size());
-            for (size_t j = 0; j < sorted.size(); ++j)
+            ::capnp::MallocMessageBuilder chunkMessage(firstSegmentWords(thisChunkSize));
+            auto                          chunk = chunkMessage.initRoot<AdjChunk>();
+            chunk.setWhich(which);
+            chunk.setChunkIndex(static_cast<uint32_t>(chunkIdx));
+
+            auto pairList = chunk.initPairs(thisChunkSize);
+            for (size_t i = 0; i < thisChunkSize; ++i)
             {
-                adj.set(j, sorted[j]);
+                const auto [node, neighbours] = next();
+                pairList[i].setNode(node);
+                const std::vector<Node> sorted = kept_neighbours(*neighbours);
+                auto                    adj    = pairList[i].initAdj(sorted.size());
+                for (size_t j = 0; j < sorted.size(); ++j)
+                {
+                    adj.set(j, sorted[j]);
+                }
             }
-            ++pIdx;
+            write_chunk(position, chunkIdx, chunkMessage, thisChunkSize);
         }
-        write_chunk(right_position, chunkIdx, chunkMessage, thisChunkSize);
-    }
+    };
+    write_side(left_position, "left", &node_entry::left, leftKept, leftChunkCount);
+    write_side(right_position, "right", &node_entry::right, rightKept, rightChunkCount);
 
     // Chunk _name_of_node
     // Note: string_view::data() is null-terminated here because the pool
@@ -1915,6 +2315,72 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         }
     }
 
+    // Chunk the value store, behind every section that an engine without
+    // value nodes reads. A chunk holds the values of one datatype in the
+    // order of their ids: the ids, the end of each lexical form within the
+    // text of the chunk, and the tags that occur in it, which each value
+    // names by its position among them. The values of a chunk are read from
+    // the records of the store (ValueStore::SectionWalk), through a buffer
+    // for the sequence numbers of as many values as a chunk holds, so the
+    // section needs the message of one chunk and that buffer, and nothing
+    // that grows with the number of values, as every other section does.
+    if (!valuePlan.section.chunks.empty())
+    {
+        std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+        auto                                walk = _values.walk_section(valuePlan.section, serialization::chunk_entries, [keep](const std::uint64_t sequence)
+                                                                        { return keep == nullptr || keep->find(ValueStore::id_class | static_cast<Node>(sequence)) != keep->end(); });
+        for (size_t chunkIdx = 0; chunkIdx < valuePlan.section.chunks.size(); ++chunkIdx)
+        {
+            const ValueStore::SectionPlan::Chunk& planned = valuePlan.section.chunks[chunkIdx];
+            const size_t                          count   = planned.values;
+
+            ::capnp::MallocMessageBuilder chunkMessage(static_cast<::capnp::uint>(serialization::value_first_segment_words(count, planned.text_bytes)));
+            auto                          chunk = chunkMessage.initRoot<ValueChunk>();
+            chunk.setChunkIndex(static_cast<uint32_t>(chunkIdx));
+            const std::string& datatype = _values.datatype_at(planned.datatype);
+            chunk.setDatatype(::capnp::Text::Reader(datatype.data(), datatype.size()));
+
+            const bool tagged = _values.tagged(planned.datatype);
+            auto       nodes  = chunk.initNodes(static_cast<::capnp::uint>(count));
+            auto       ends   = chunk.initEnds(static_cast<::capnp::uint>(count));
+            auto       text   = chunk.initText(static_cast<::capnp::uint>(planned.text_bytes));
+            auto       tagOf  = chunk.initTagIndex(static_cast<::capnp::uint>(tagged ? count : 0));
+
+            // The tags of the chunk in the order in which its values first
+            // name them, and the position of each among them.
+            std::vector<std::uint32_t>                                 chunkTags;
+            ankerl::unordered_dense::map<std::uint32_t, std::uint32_t> positionOfTag;
+
+            std::uint64_t written = 0;
+            size_t        entered = 0;
+            walk.values(chunkIdx, [&](const std::uint64_t sequence)
+                        {
+                nodes.set(static_cast<::capnp::uint>(entered), ValueStore::id_class | static_cast<Node>(sequence));
+                _values.lexical_pieces(sequence, [&](const std::string_view piece)
+                                       {
+                    std::memcpy(text.begin() + written, piece.data(), piece.size());
+                    written += piece.size(); });
+                ends.set(static_cast<::capnp::uint>(entered), static_cast<std::uint32_t>(written));
+                if (tagged)
+                {
+                    const std::uint32_t tag      = _values.tag_of(sequence);
+                    const auto [position, fresh] = positionOfTag.try_emplace(tag, static_cast<std::uint32_t>(chunkTags.size()));
+                    if (fresh) chunkTags.push_back(tag);
+                    tagOf.set(static_cast<::capnp::uint>(entered), position->second);
+                }
+                ++entered; });
+            if (entered != count || written != planned.text_bytes) throw std::logic_error("Saving: values chunk " + std::to_string(chunkIdx) + " holds other values than were laid out for it");
+
+            auto tags = chunk.initTags(static_cast<::capnp::uint>(chunkTags.size()));
+            for (size_t i = 0; i < chunkTags.size(); ++i)
+            {
+                const std::string& tag = _values.tag_at(chunkTags[i]);
+                tags.set(static_cast<::capnp::uint>(i), ::capnp::Text::Reader(tag.data(), tag.size()));
+            }
+            write_chunk(value_position, chunkIdx, chunkMessage, count);
+        }
+    }
+
     // Every chunk now occupies its designated position, and the directory
     // is written over its zeros. The output writes directly to the
     // descriptor without buffering, so the descriptor is where the output
@@ -2016,6 +2482,7 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         uint32_t nameOfNodeChunkCount = impl.getNameOfNodeChunkCount();
         uint32_t nodeOfNameChunkCount = impl.getNodeOfNameChunkCount();
         uint32_t annotationChunkCount = impl.getAnnotationChunkCount();
+        uint32_t valueChunkCount      = impl.getValueChunkCount();
 
         // Following the header, on which a file that is not a network fails,
         // and its chunk directory, which refuses a file that it does not
@@ -2032,7 +2499,12 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         // instead.
         if (directory)
         {
-            reserve_for_load(node_map_sizing::load_reserve(directory->entries(FileSection::LEFT), directory->entries(FileSection::RIGHT), whole_section, whole_section));
+            reserve_for_load(node_map_sizing::load_reserve(map_entries(*directory, FileSection::LEFT), map_entries(*directory, FileSection::RIGHT), whole_section, whole_section));
+            // The content index of the value store is not in the file: the
+            // load builds it from the value chunks, and sizes it once for
+            // the values they hold.
+            std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+            _values.reserve(value_entries(*directory, whole_section));
         }
 
         {
@@ -2040,6 +2512,7 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
             line << "Loading: left chunks=" << leftChunkCount << ", right chunks=" << rightChunkCount
                  << ", nameOfNode chunks=" << nameOfNodeChunkCount << ", nodeOfName chunks=" << nodeOfNameChunkCount;
             if (annotationChunkCount != 0) line << ", annotation chunks=" << annotationChunkCount;
+            if (valueChunkCount != 0) line << ", value chunks=" << valueChunkCount;
         }
 
         loadLeftRightChunks(bufferedInput, options, leftChunkCount, rightChunkCount);
@@ -2047,6 +2520,8 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         loadNameOfNodeChunks(bufferedInput, options, nameOfNodeChunkCount);
         loadNodeOfNameChunks(bufferedInput, options, nodeOfNameChunkCount);
         loadAnnotationChunks(bufferedInput, options, annotationChunkCount);
+        loadValueChunks(bufferedInput, options, valueChunkCount);
+        report_loaded_values();
         _loaded_view = false;
 
         io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "String pool size after load: " << _string_pool.size();
@@ -2059,6 +2534,11 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         _pidx_node_count = _nodes.size() - _absent_left;
         _pidx_last       = _last;
         _pidx_last_var   = _last_var;
+        // The value nodes take no id from the node counter and stand
+        // outside the node map, so neither number above moves with them:
+        // the literal counter and their number do.
+        _pidx_literal_counter  = _values.counter();
+        _pidx_value_node_count = _value_nodes_live;
         {
             std::unique_lock lock(_pred_idx_mtx);
             _pidx_changed.clear();
@@ -2113,20 +2593,25 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
         uint32_t rightChunkCount      = impl.getRightChunkCount();
         uint32_t nameOfNodeChunkCount = impl.getNameOfNodeChunkCount();
         uint32_t nodeOfNameChunkCount = impl.getNodeOfNameChunkCount();
+        uint32_t annotationChunkCount = impl.getAnnotationChunkCount();
+        uint32_t valueChunkCount      = impl.getValueChunkCount();
         auto     leftSelector         = detail::normalize_chunk_selector(selection.left, leftChunkCount, selection.left_explicit);
         auto     rightSelector        = detail::normalize_chunk_selector(selection.right, rightChunkCount, selection.right_explicit);
         auto     nameOfNodeSelector   = detail::normalize_chunk_selector(selection.nameOfNode, nameOfNodeChunkCount, selection.name_of_node_explicit);
         auto     nodeOfNameSelector   = detail::normalize_chunk_selector(selection.nodeOfName, nodeOfNameChunkCount, selection.node_of_name_explicit);
+        auto     valuesSelector       = detail::normalize_chunk_selector(selection.values, valueChunkCount, selection.values_explicit);
 
         const detail::chunk_selector* leftSelectorPtr       = selection.left_explicit ? &leftSelector : nullptr;
         const detail::chunk_selector* rightSelectorPtr      = selection.right_explicit ? &rightSelector : nullptr;
         const detail::chunk_selector* nameOfNodeSelectorPtr = selection.name_of_node_explicit ? &nameOfNodeSelector : nullptr;
         const detail::chunk_selector* nodeOfNameSelectorPtr = selection.node_of_name_explicit ? &nodeOfNameSelector : nullptr;
+        const detail::chunk_selector* valuesSelectorPtr     = selection.values_explicit ? &valuesSelector : nullptr;
 
         const size_t requestedLeftChunks       = selection.left_explicit ? leftSelector.size() : leftChunkCount;
         const size_t requestedRightChunks      = selection.right_explicit ? rightSelector.size() : rightChunkCount;
         const size_t requestedNameOfNodeChunks = selection.name_of_node_explicit ? nameOfNodeSelector.size() : nameOfNodeChunkCount;
         const size_t requestedNodeOfNameChunks = selection.node_of_name_explicit ? nodeOfNameSelector.size() : nodeOfNameChunkCount;
+        const size_t requestedValueChunks      = selection.values_explicit ? valuesSelector.size() : valueChunkCount;
 
         // BEFORE the graph is touched. A selector naming a chunk the
         // file does not have is the most ordinary way to get this
@@ -2139,15 +2624,21 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
         validate_chunk_selector(rightSelector, rightChunkCount, "right");
         validate_chunk_selector(nameOfNodeSelector, nameOfNodeChunkCount, "nameOfNode");
         validate_chunk_selector(nodeOfNameSelector, nodeOfNameChunkCount, "nodeOfName");
+        validate_chunk_selector(valuesSelector, valueChunkCount, "values");
 
-        io::OutputStream(_output, io::OutputChannel::Diagnostic, true)
-            << "Partial loading: left chunks=" << requestedLeftChunks << "/" << leftChunkCount
-            << ", right chunks=" << requestedRightChunks << "/" << rightChunkCount
-            << ", nameOfNode chunks=" << requestedNameOfNodeChunks << "/"
-            << nameOfNodeChunkCount
-            << ", nodeOfName chunks=" << requestedNodeOfNameChunks << "/"
-            << nodeOfNameChunkCount
-            << ", skip_payload=" << (skip_payload ? "true" : "false");
+        {
+            // A network without value nodes has no value section, and the
+            // line names the section only for one that has.
+            io::OutputStream line(_output, io::OutputChannel::Diagnostic, true);
+            line << "Partial loading: left chunks=" << requestedLeftChunks << "/" << leftChunkCount
+                 << ", right chunks=" << requestedRightChunks << "/" << rightChunkCount
+                 << ", nameOfNode chunks=" << requestedNameOfNodeChunks << "/"
+                 << nameOfNodeChunkCount
+                 << ", nodeOfName chunks=" << requestedNodeOfNameChunks << "/"
+                 << nodeOfNameChunkCount;
+            if (valueChunkCount != 0) line << ", value chunks=" << requestedValueChunks << "/" << valueChunkCount;
+            line << ", skip_payload=" << (skip_payload ? "true" : "false");
+        }
 
         clear_loaded_state();
         state_cleared = true;
@@ -2170,6 +2661,7 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
                                     || rightSelectorPtr == nullptr || !rightSelector.empty();
         const bool want_name_of_node = nameOfNodeSelectorPtr == nullptr || !nameOfNodeSelector.empty();
         const bool want_node_of_name = nodeOfNameSelectorPtr == nullptr || !nodeOfNameSelector.empty();
+        const bool want_values       = valueChunkCount != 0 && (valuesSelectorPtr == nullptr || !valuesSelector.empty());
 
         // THIS STREAM IS SEQUENTIAL. A section that is not read is not
         // consumed either, so everything after it would be parsed from
@@ -2184,13 +2676,22 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
         //
         // The manifest path is unaffected: it seeks to each chunk's
         // offset instead of streaming past the others.
-        if (want_left_right || want_name_of_node || want_node_of_name)
+        //
+        // The value section stands last, behind the annotations, which a
+        // partial load does not read: a load that wants a chunk of it reads
+        // past every section before it.
+        if (want_left_right || want_name_of_node || want_node_of_name || want_values)
         {
             // The nodes contained within the selected chunks, as recorded by
             // the directory, and nothing for a chunk that is merely read past.
             if (directory)
             {
-                reserve_for_load(node_map_sizing::load_reserve(directory->entries(FileSection::LEFT), directory->entries(FileSection::RIGHT), leftSelectorPtr, rightSelectorPtr));
+                reserve_for_load(node_map_sizing::load_reserve(map_entries(*directory, FileSection::LEFT), map_entries(*directory, FileSection::RIGHT), leftSelectorPtr, rightSelectorPtr));
+                if (want_values)
+                {
+                    std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+                    _values.reserve(value_entries(*directory, valuesSelectorPtr));
+                }
             }
             loadLeftRightChunks(bufferedInput,
                                 options,
@@ -2200,14 +2701,20 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
                                 rightSelectorPtr);
             finish_load();
         }
-        if (want_name_of_node || want_node_of_name)
+        if (want_name_of_node || want_node_of_name || want_values)
         {
             loadNameOfNodeChunks(bufferedInput, options, nameOfNodeChunkCount, nameOfNodeSelectorPtr);
         }
-        if (want_node_of_name)
+        if (want_node_of_name || want_values)
         {
             loadNodeOfNameChunks(bufferedInput, options, nodeOfNameChunkCount, nodeOfNameSelectorPtr);
         }
+        if (want_values)
+        {
+            skipAnnotationChunks(bufferedInput, options, annotationChunkCount);
+            loadValueChunks(bufferedInput, options, valueChunkCount, valuesSelectorPtr);
+        }
+        report_loaded_values();
 
         io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "String pool size after partial load: " << _string_pool.size();
 

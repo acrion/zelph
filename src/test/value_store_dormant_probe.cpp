@@ -28,7 +28,9 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 // causes it to allocate: a session without a literal incurs no cost for the
 // store. The content index and the two lookup tables are the parts that
 // would: each allocates upon its construction, thus the store builds them
-// with its first value.
+// with its first value. The reserve that a load makes for the values of its
+// file is counted here as well: none for a file without values, and for the
+// others one that spares the content index its growths.
 //
 // What a process allocates is counted by its allocation functions, which is
 // why this is a standalone program and not part of the test suite: it
@@ -37,9 +39,11 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "network/value_store.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <string>
 
 namespace
 {
@@ -108,6 +112,43 @@ int main()
         store.clear();
         expect(store.find("x", xsd_string, "") == 0 && store.size() == 0, "an emptied store holds no value");
         expect(allocations == emptied, "an emptied store allocates nothing until its next value");
+    }
+
+    // A load sizes the content index for the values of the chunks it reads,
+    // as the chunk directory records them, before it enters the first of
+    // them (reserve). A file without value nodes gives the number 0, and the
+    // store of such a load stays as it is: the reserve builds no table, and
+    // neither does a question for the counter.
+    {
+        ValueStore        store;
+        const std::size_t before = allocations;
+        store.reserve(0);
+        (void)store.counter();
+        (void)store.next_id();
+        expect(allocations == before, "the reserve of a load without values leaves the store without an allocation");
+    }
+
+    // With the reserve, the index takes the values of a load without a
+    // growth of its bucket array, each of which hashes every value entered
+    // so far once more: the same values cost fewer allocations with the
+    // reserve than without it.
+    {
+        const auto load = [xsd_string](const bool reserved)
+        {
+            constexpr std::uint64_t values = 4096;
+            ValueStore              store;
+            store.set_counter(values);
+            const std::uint32_t datatype = store.datatype_index(xsd_string);
+            const std::size_t   before   = allocations;
+            if (reserved) store.reserve(values);
+            for (std::uint64_t i = 0; i < values; ++i)
+                store.load(ValueStore::id_class | i, datatype, 0, std::to_string(i));
+            return allocations - before;
+        };
+        const std::size_t with_reserve    = load(true);
+        const std::size_t without_reserve = load(false);
+        std::printf("allocations of a load of 4096 values: %zu with the reserve, %zu without\n", with_reserve, without_reserve);
+        expect(with_reserve < without_reserve, "the reserve spares the index its growths while a load fills it");
     }
 
     if (failures == 0) std::printf("the value store allocates nothing before its first value\n");

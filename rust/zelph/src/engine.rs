@@ -347,6 +347,15 @@ impl Engine {
     /// datatype lacking a tag are all refused via [`ErrorKind::Runtime`]. An
     /// empty tag counts as no tag. A value node carries no name, and
     /// [`fact`](Engine::fact) refuses it as a predicate.
+    ///
+    /// Refused in the same way are a lexical form of more than 256 MiB, which
+    /// no chunk of the value section of a file holds, and the creation of a
+    /// node in a graph that does not know every literal of the file it was
+    /// loaded from: after a load that left chunks of the value section out,
+    /// after a load that was refused once it had discarded the graph before
+    /// it, and while the graph holds a value node without its text. A literal
+    /// whose node such a graph holds with its text is found there all the
+    /// same.
     pub fn literal(&self, lexical: &str, datatype: &str, lang: Option<&str>) -> Result<Node> {
         let datatype = cstring(datatype)?;
         let lang = lang.map(cstring).transpose()?;
@@ -368,7 +377,8 @@ impl Engine {
 
     /// The literal represented by a value node, or `None` for a node that is
     /// not a value node: what [`literal`](Engine::literal) was given, with the
-    /// tag in lowercase. `literal` gives the node once more for it.
+    /// tag in lowercase. `literal` gives the node once more for it. A value
+    /// node that a load left without its text answers `None` as well.
     pub fn literal_parts(&self, node: Node) -> Result<Option<LiteralParts>> {
         let mut lexical: *mut c_char = ptr::null_mut();
         let mut length: usize = 0;
@@ -680,10 +690,12 @@ impl Engine {
 
     /// Save the graph, as the `.save` command does. The path must end in
     /// `.bin`. A `=>` fact written by [`fact`](Engine::fact) undergoes
-    /// verification first, as before a run (see there). A network that holds a
-    /// value node ([`literal`](Engine::literal)) is refused via
-    /// [`ErrorKind::Runtime`], and nothing is written: a file does not yet
-    /// store the texts of value nodes.
+    /// verification first, as before a run (see there). The value nodes
+    /// ([`literal`](Engine::literal)) are saved with their lexical forms,
+    /// datatypes and tags, and a load of the file gives each the id it had.
+    /// A graph that holds a value node without its text, or a statement that
+    /// names one, is not saved: the call fails before it touches a file at
+    /// `path`.
     ///
     /// What a compiled net has learnt lives in the net until
     /// [`Net::write_back`] puts it into the graph, so a save without that

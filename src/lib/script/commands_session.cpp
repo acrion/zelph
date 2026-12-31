@@ -902,6 +902,11 @@ namespace zelph::console
                 selection.nodeOfName            = parse_chunk_index_list(value, "nodeOfName");
                 selection.node_of_name_explicit = true;
             }
+            else if (key == "values")
+            {
+                selection.values          = parse_chunk_index_list(value, "values");
+                selection.values_explicit = true;
+            }
             else if (key == "route-node" || key == "route_node")
             {
                 selection.route_nodes          = parse_node_id_list(value, "route-node");
@@ -994,7 +999,8 @@ namespace zelph::console
                                         + static_cast<uint64_t>(stats.right_chunk_count)
                                         + static_cast<uint64_t>(stats.name_of_node_count)
                                         + static_cast<uint64_t>(stats.node_of_name_count)
-                                        + static_cast<uint64_t>(stats.annotation_count);
+                                        + static_cast<uint64_t>(stats.annotation_count)
+                                        + static_cast<uint64_t>(stats.value_count);
 
         _n->out_stream() << "Serialized File Statistics:" << std::endl;
         _n->out_stream() << "------------------------" << std::endl;
@@ -1007,6 +1013,7 @@ namespace zelph::console
         // Only a file that includes the section reports it, as .index-file
         // does.
         if (stats.annotation_count != 0) _n->out_stream() << "Annotation Chunks: " << stats.annotation_count << std::endl;
+        if (stats.value_count != 0) _n->out_stream() << "Value Chunks: " << stats.value_count << std::endl;
         _n->out_stream() << "Total Chunks: " << total_chunks << std::endl;
         // Below the lines that scripts read, ensuring they remain unchanged.
         // A load sizes the node map from a directory that matches, refuses a

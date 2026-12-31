@@ -1998,7 +1998,10 @@ size_t Zelph::Impl::cleanup_dangling_names()
     ankerl::unordered_dense::set<Node> valid_nodes;
     {
         std::shared_lock<std::shared_mutex> lock(_smtx_left);
-        valid_nodes.reserve(_nodes.size() - _absent_left);
+        // The entries of the map that have a left side are at most its
+        // entries, and at most the nodes of the graph, which the value
+        // nodes are among.
+        valid_nodes.reserve((std::min)(_nodes.size(), _nodes.size() + _value_nodes_live - _absent_left));
         for (const auto& pair : _nodes)
         {
             if (!pair.second.left.is_absent()) valid_nodes.insert(pair.first);
