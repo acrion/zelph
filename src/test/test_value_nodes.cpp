@@ -35,6 +35,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include "wikidata_dump.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -44,6 +45,7 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <functional>
 #include <iterator>
 #include <map>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1535,6 +1537,27 @@ TEST_CASE("value nodes: the help of .list and .node-map-load-factor sets the val
     CHECK(any_output_contains(collector, "for a value node, the node of a literal, which has none."));
 }
 
+// A slice and a view hold a few value nodes of a network that may hold many
+// more, under the ids they had there. What the others cost the network that
+// loads the slice or the view decides whether a part of a large graph fits a
+// small machine, so the two commands say it: the memory of the value nodes
+// that are held, and next to nothing for the ones that are not.
+TEST_CASE("value nodes: the help of .save-predicates and .load-partial says what the value nodes cost the network that loads them")
+{
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+
+    interactive.process(".help .save-predicates");
+    CHECK(any_output_contains(collector, "that network memory: it holds 48 bytes for each value node of the"));
+    CHECK(any_output_contains(collector, "slice, and for the value nodes that stayed behind under two bits each,"));
+    CHECK(any_output_contains(collector, "loads in the memory of the same two in a network of their own."));
+
+    collector.clear();
+    interactive.process(".help .load-partial");
+    CHECK(any_output_contains(collector, "not know every literal of the file. A view holds 48 bytes at most for a"));
+    CHECK(any_output_contains(collector, "out under two bits each, or nothing where a block of 512 sequence"));
+}
+
 // A statement, a list, and a set print a value node inside them just as they
 // print any atom. Two things would go wrong without care: a rendering
 // containing a blank is interpreted as a nested statement and enclosed in
@@ -2306,6 +2329,212 @@ TEST_CASE("value nodes: a sequence number that a removed value node had is not g
     CHECK_FALSE(graph->exists(last));
 }
 
+// A save of selected predicates keeps the value nodes of the statements it
+// keeps, under their ids, and the literal counter of the network it was cut
+// from; a network that is saved after value nodes were removed keeps the
+// ones that are left. Either file holds a few of the numbers below its
+// counter. The network that loads it keeps a record and an entry for each
+// value node of the file and for no number between them, and its next value
+// node stands behind them, at the counter. With arrays over the sequence
+// numbers, the two value nodes of such a slice took the memory of every
+// value node of the network they came from, during the load or with the
+// first value node created after it.
+TEST_CASE("value nodes: a loaded network keeps a slot for each value node of its file, and none for the numbers between them")
+{
+    const fs::path file  = fs::temp_directory_path() / "zelph_value_nodes_slots.bin";
+    const fs::path again = fs::temp_directory_path() / "zelph_value_nodes_slots_again.bin";
+    fs::remove(file);
+    fs::remove(again);
+
+    constexpr std::size_t values = 3000;
+    Node                  first = 0, last = 0;
+    std::size_t           kept = 0; // the value nodes of the file
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    {
+        const Node x = graph->node("x"), q = graph->node("q"), s = graph->node("s"), keeps = graph->node("keeps");
+        for (std::size_t i = 0; i < values; ++i)
+        {
+            const Node value = graph->literal("v" + std::to_string(i), i % 2 == 0 ? xsd_string : xsd_integer);
+            graph->fact(x, q, {value});
+            if (i == 0 || i == values - 1) graph->fact(s, keeps, {value});
+            (i == 0 ? first : last) = value;
+        }
+    }
+    REQUIRE(first == value_class);
+    REQUIRE(last == (value_class | (values - 1)));
+
+    // The network that created them has no gap: every number stands at its
+    // own slot, and no bitmap is kept.
+    const auto created = graph->value_node_state();
+    CHECK(created.slots == values);
+    CHECK(created.direct == values);
+    CHECK(created.blocks == 0);
+    CHECK(created.records == values);
+    CHECK(created.entries == values);
+
+    SUBCASE("a save of selected predicates")
+    {
+        interactive.process(".save-predicates \"" + file.string() + "\" keeps");
+        kept = 2;
+    }
+    SUBCASE("a save after the other value nodes were removed")
+    {
+        interactive.process(".prune-facts x q O");
+        interactive.process(".cleanup");
+        REQUIRE(graph->literal_count() == 2);
+
+        // The session that removed them keeps their records and their
+        // entries until a load or .new gives them up, and its next value
+        // node takes the slot behind the last one, not one of theirs.
+        const auto removed = graph->value_node_state();
+        CHECK(removed.slots == values);
+        CHECK(removed.records == values);
+        CHECK(removed.entries == values);
+        const Node another = graph->literal("another", xsd_string);
+        CHECK(another == (value_class | values));
+        graph->fact(graph->node("s"), graph->node("keeps"), {another});
+        const auto grown = graph->value_node_state();
+        CHECK(grown.slots == values + 1);
+        CHECK(grown.records == values + 1);
+        CHECK(grown.entries == values + 1);
+
+        interactive.process(".save \"" + file.string() + "\"");
+        kept = 3;
+    }
+
+    interactive.process(".load \"" + file.string() + "\"");
+    fs::remove(file);
+
+    // The number 0 stands at its own slot, and the others behind it, found
+    // through one block of the bitmap for each stretch of 512 numbers that
+    // holds one of them.
+    const auto loaded = graph->value_node_state();
+    CHECK(loaded.slots == kept);
+    CHECK(loaded.records == kept);
+    CHECK(loaded.entries == kept);
+    CHECK(loaded.direct == 1);
+    CHECK(loaded.blocks == 1);
+    CHECK(graph->literal_count() == kept);
+
+    CHECK(graph->exists(first));
+    CHECK(graph->exists(last));
+    CHECK(parts_of(graph, first).lexical == "v0");
+    CHECK(parts_of(graph, last).lexical == "v" + std::to_string(values - 1));
+    CHECK(parts_of(graph, last).datatype == xsd_integer);
+    CHECK(graph->find_literal("v0", xsd_string) == first);
+    CHECK(graph->find_literal("v" + std::to_string(values - 1), xsd_integer) == last);
+    CHECK_FALSE(graph->exists(value_class | 1));
+    CHECK_FALSE(graph->exists(value_class | (values - 2)));
+    CHECK_FALSE(graph->literal_parts(value_class | 1).has_value());
+    CHECK(graph->find_literal("v1", xsd_integer) == 0);
+
+    collector.clear();
+    interactive.process("s keeps X");
+    CHECK(collect_answers(collector).size() == kept);
+    CHECK(answers_contain(collector, "s keeps \"v0\"^^xsd:string"));
+    CHECK(answers_contain(collector, "s keeps \"v" + std::to_string(values - 1) + "\"^^xsd:integer"));
+
+    // The next value node takes the number at the counter, behind every
+    // number of the network the file came from, and the slot behind the
+    // loaded ones.
+    const Node next = graph->literal("new", xsd_string);
+    CHECK(next == (value_class | (values + kept - 2)));
+    graph->fact(graph->node("s"), graph->node("keeps"), {next});
+    const auto grown = graph->value_node_state();
+    CHECK(grown.slots == kept + 1);
+    CHECK(grown.records == kept + 1);
+    CHECK(grown.entries == kept + 1);
+
+    // The file of that network gives every value node back under its id.
+    interactive.process(".save \"" + again.string() + "\"");
+    interactive.process(".load \"" + again.string() + "\"");
+    fs::remove(again);
+    CHECK(graph->value_node_state().slots == kept + 1);
+    CHECK(parts_of(graph, first).lexical == "v0");
+    CHECK(parts_of(graph, last).lexical == "v" + std::to_string(values - 1));
+    CHECK(parts_of(graph, next).lexical == "new");
+    CHECK(graph->literal("after", xsd_string) == (next + 1));
+}
+
+// The literal counter of a file is taken as its header gives it, since
+// nothing else in the file says what it ought to be (rdf-spec/storage.md,
+// "What a load refuses"). A counter far above the value nodes of the file is
+// what a damaged header holds, or the file of another writer, and the engine
+// itself writes one into every slice of a large network. The test writes the
+// header of a saved network with the counter 2^41, which the engine would
+// write once a network had given out that many numbers. To the loaded network
+// the counter is a number: its value nodes take the memory of their own
+// count, and the next one is created at the counter, behind them. With
+// arrays over the sequence numbers, that creation asked for 48 bytes for
+// each number below 2^41.
+TEST_CASE("value nodes: a file whose header gives a literal counter of 2^41 loads, and the network creates a value node at it")
+{
+    const fs::path file  = fs::temp_directory_path() / "zelph_value_nodes_high_counter.bin";
+    const fs::path again = fs::temp_directory_path() / "zelph_value_nodes_high_counter_again.bin";
+    fs::remove(file);
+    fs::remove(again);
+
+    constexpr std::uint64_t counter = std::uint64_t{1} << 41;
+    std::vector<Held>       held;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        held = build_values(interactive);
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+    rewrite_header(file, [](zelph::network::ZelphImpl::Builder header)
+                   {
+        REQUIRE(header.getLiteralCounter() == 4);
+        header.setLiteralCounter(std::uint64_t{1} << 41); });
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    interactive.process(".load \"" + file.string() + "\"");
+    fs::remove(file);
+
+    CHECK(graph->literal_count() == held.size());
+    for (const Held& value : held)
+        check_held(graph, value);
+    const auto loaded = graph->value_node_state();
+    CHECK(loaded.slots == held.size());
+    CHECK(loaded.direct == held.size());
+    CHECK(loaded.blocks == 0);
+    CHECK(loaded.records == held.size());
+    CHECK(loaded.entries == held.size());
+
+    const Node next = graph->literal("new", xsd_string);
+    CHECK(next == (value_class | counter));
+    CHECK(parts_of(graph, next).lexical == "new");
+    graph->fact(graph->node("a"), graph->node("p"), {next});
+    collector.clear();
+    interactive.process("a p X");
+    CHECK(answers_contain(collector, "a p \"plain\"^^xsd:string"));
+    CHECK(answers_contain(collector, "a p \"new\"^^xsd:string"));
+    const auto grown = graph->value_node_state();
+    CHECK(grown.slots == held.size() + 1);
+    CHECK(grown.records == held.size() + 1);
+    CHECK(grown.entries == held.size() + 1);
+    CHECK(grown.blocks == 1);
+    CHECK(graph->literal("more", xsd_string) == (value_class | (counter + 1)));
+
+    // The file of the network holds the new value nodes under their ids, and
+    // the network that loads it numbers on behind them.
+    interactive.process(".cleanup");
+    interactive.process(".save \"" + again.string() + "\"");
+    interactive.process(".load \"" + again.string() + "\"");
+    fs::remove(again);
+    for (const Held& value : held)
+        check_held(graph, value);
+    CHECK(graph->find_literal("new", xsd_string) == next);
+    CHECK(graph->exists(next));
+    CHECK(graph->find_literal("more", xsd_string) == 0);
+    CHECK(graph->literal("after", xsd_string) == (value_class | (counter + 2)));
+}
+
 // A network whose value nodes are all gone writes a header with its literal
 // counter and no chunk of the value section. Such a file has no text that a
 // load could leave out, so the loaded network creates value nodes, and it
@@ -2738,6 +2967,148 @@ TEST_CASE("value nodes: a partial load that leaves the names out reads the value
         CHECK(graph->exists(value.node) == adjacency);
     }
     CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+}
+
+// A view of the value section without the adjacency meets the value nodes in
+// the order of the chunks, which is by datatype: the values of the second
+// chunk lie between those of the first. Each literal is found under the id
+// of its file all the same, and once the load is through, the records stand
+// in the order of the numbers and are as many as the texts the view holds,
+// with no entry of the adjacency beside them. The file here lacks two of the
+// numbers below its counter, so the view keeps a bitmap behind the first of
+// them.
+TEST_CASE("value nodes: a view of the texts of two datatypes holds each literal under its id, at the slot of its number")
+{
+    const fs::path file = fs::temp_directory_path() / "zelph_value_nodes_texts_alone.bin";
+    fs::remove(file);
+
+    // Eight literals of two datatypes that take turns, of which the ones with
+    // the numbers 2 and 5 are held by no statement and removed.
+    std::vector<Held> held;
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            const std::string& datatype = i % 2 == 0 ? xsd_string : xsd_integer;
+            const Node         value    = graph->literal("v" + std::to_string(i), datatype);
+            if (i == 2 || i == 5) continue;
+            graph->fact(graph->node("s"), graph->node("p"), {value});
+            held.push_back({value, "v" + std::to_string(i), datatype, ""});
+        }
+        interactive.process(".cleanup");
+        REQUIRE(graph->literal_count() == held.size());
+        interactive.process(".save \"" + file.string() + "\"");
+    }
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+
+    SUBCASE("the texts alone")
+    {
+        interactive.process(".load-partial \"" + file.string() + "\" left=none right=none");
+        CHECK(graph->literal_count() == held.size());
+        for (const Held& value : held)
+        {
+            CAPTURE(value.lexical);
+            CHECK(graph->find_literal(value.lexical, value.datatype) == value.node);
+            const Zelph::LiteralParts parts = parts_of(graph, value.node);
+            CHECK(parts.lexical == value.lexical);
+            CHECK(parts.datatype == value.datatype);
+            // The node itself is not in the view.
+            CHECK_FALSE(graph->exists(value.node));
+        }
+        CHECK(graph->find_literal("v2", xsd_string) == 0);
+        CHECK_FALSE(graph->literal_parts(value_class | 5).has_value());
+
+        // The numbers 0 and 1 at their own slots, and 3, 4, 6 and 7 behind
+        // them.
+        const auto state = graph->value_node_state();
+        CHECK(state.slots == held.size());
+        CHECK(state.records == held.size());
+        CHECK(state.entries == 0);
+        CHECK(state.direct == 2);
+        CHECK(state.blocks == 1);
+    }
+
+    SUBCASE("the texts of the second datatype alone, and then the adjacency of every value node beside them")
+    {
+        // The chunk of xsd:integer holds the numbers 1, 3 and 7.
+        interactive.process(".load-partial \"" + file.string() + "\" left=none right=none values=1");
+        const auto texts = graph->value_node_state();
+        CHECK(texts.slots == 3);
+        CHECK(texts.records == 3);
+        CHECK(texts.entries == 0);
+        CHECK(texts.direct == 0);
+
+        // The adjacency comes first in a file, and its value nodes in the
+        // order of their numbers: the values find the slots it left.
+        interactive.process(".load-partial \"" + file.string() + "\" values=1");
+        const auto view = graph->value_node_state();
+        CHECK(view.slots == held.size());
+        CHECK(view.entries == held.size());
+        CHECK(view.records == held.size());
+        for (const Held& value : held)
+        {
+            CAPTURE(value.lexical);
+            CHECK(graph->exists(value.node));
+            CHECK(graph->literal_parts(value.node).has_value() == (value.datatype == xsd_integer));
+        }
+    }
+
+    SUBCASE("the whole file")
+    {
+        interactive.process(".load \"" + file.string() + "\"");
+        for (const Held& value : held)
+            check_held(graph, value);
+        const auto state = graph->value_node_state();
+        CHECK(state.slots == held.size());
+        CHECK(state.records == held.size());
+        CHECK(state.entries == held.size());
+        CHECK(state.direct == 2);
+        CHECK(state.blocks == 1);
+    }
+
+    SUBCASE("a file of the texts alone, as a program saves it from such a view, loads whole")
+    {
+        // A program that loads the view through the library is in no partial
+        // mode and may save it: the file holds the value section and no
+        // adjacency of a value node, so the load of the whole file meets the
+        // values in the order of the datatypes, with no slot given ahead of
+        // them.
+        const fs::path texts = fs::temp_directory_path() / "zelph_value_nodes_texts_alone_saved.bin";
+        fs::remove(texts);
+        {
+            Zelph                    z([](const zelph::io::OutputEvent&) {});
+            Zelph::BinChunkSelection selection;
+            selection.left_explicit  = true;
+            selection.right_explicit = true;
+            z.load_from_file(file.string(), selection, false);
+            REQUIRE_NOTHROW(z.save_to_file(texts.string()));
+        }
+        interactive.process(".load \"" + texts.string() + "\"");
+        fs::remove(texts);
+        CHECK(graph->literal_count() == held.size());
+        for (const Held& value : held)
+        {
+            CAPTURE(value.lexical);
+            CHECK(graph->find_literal(value.lexical, value.datatype) == value.node);
+            CHECK(parts_of(graph, value.node).lexical == value.lexical);
+        }
+        const auto state = graph->value_node_state();
+        CHECK(state.slots == held.size());
+        CHECK(state.records == held.size());
+        CHECK(state.entries == 0);
+        CHECK(state.direct == 2);
+        CHECK(state.blocks == 1);
+
+        // The network knows every literal of its file and numbers on from
+        // its counter.
+        CHECK(graph->literal("new", xsd_string) == (value_class | 8));
+    }
+    fs::remove(file);
 }
 
 // A whole-file load that reads every chunk is no view: the next load of a
@@ -3271,6 +3642,390 @@ TEST_CASE("value nodes: a save refuses the statements over value nodes in a view
     fs::remove(target);
 }
 
+// A view may take the two sides of the adjacency from different chunks, and
+// then the right side names a value node below the ones that the left side
+// named before it: the slots that the left side gave stand in the order of
+// their numbers, and the one of the late node behind them. The load puts
+// them in order once it has read its chunks. Each side has to stay with the
+// node it was read for, and each text with its node, or the view would show
+// the statements of one literal under another.
+//
+// The network is the one of the cases above, with the first of its three
+// value nodes at the end of the first chunk of each side and the other two
+// in the second.
+TEST_CASE("value nodes: a view that reads the sides of the adjacency from different chunks holds each value node at the slot of its number" * doctest::test_suite("slow"))
+{
+    const fs::path saved  = fs::temp_directory_path() / "zelph_value_nodes_sides_apart.bin";
+    const auto     values = save_statements_ahead(saved, 1);
+
+    zelph::io::OutputCollector  collector;
+    zelph::console::Interactive interactive(collector.sink());
+    auto* const                 graph = interactive.graph();
+    // The left sides of the second chunk, which holds the value nodes with
+    // the numbers 1 and 2, and then the right sides of the first, which ends
+    // with the value node of the number 0.
+    interactive.process(".load-partial \"" + saved.string() + "\" left=1 right=0");
+    fs::remove(saved);
+
+    const auto state = graph->value_node_state();
+    CHECK(state.slots == 3);
+    CHECK(state.direct == 3);
+    CHECK(state.blocks == 0);
+    CHECK(state.entries == 3);
+    CHECK(state.records == 3);
+
+    // A node exists by its left side.
+    CHECK_FALSE(graph->exists(values.population));
+    CHECK(graph->exists(values.founded));
+    CHECK(graph->exists(values.motto));
+
+    // The left side of each of the two is the one it had: `founded` is the
+    // object of two statements, and `motto` the subject of one.
+    CHECK(graph->right_count(values.founded) == 2);
+    CHECK(graph->right_count(values.motto) == 1);
+    CHECK(graph->left_count(values.founded) == 0);
+    CHECK(graph->right_count(values.population) == 0);
+
+    CHECK(parts_of(graph, values.population).lexical == "1910683");
+    CHECK(parts_of(graph, values.founded).lexical == "0808");
+    CHECK(parts_of(graph, values.motto).lexical == "Tor zur Welt");
+    CHECK(parts_of(graph, values.motto).lang == "de");
+    CHECK(graph->find_literal("0808", xsd + "gYear") == values.founded);
+    CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+
+    // The walk over all nodes gives the two that exist, once each.
+    std::size_t listed = 0;
+    for (const Node node : graph->get_all_nodes_view())
+        if (Zelph::is_literal(node))
+        {
+            CHECK((node == values.founded || node == values.motto));
+            ++listed;
+        }
+    CHECK(listed == 2);
+}
+
+namespace
+{
+    // A value node of the network of the cases below, with the two
+    // statements that hold it.
+    struct Spanned
+    {
+        Held value;
+        Node as_object{0};  // the statement `sN p value`
+        Node as_subject{0}; // the statement `value r t`
+    };
+
+    // The network of the cases below: `numbers` literals "v0", "v1", ... of
+    // two datatypes that take turns, each the object of a statement of its
+    // own and the subject of another, apart from those whose numbers
+    // `removed` names, which no statement holds and which .cleanup removes
+    // ahead of the save; and as many further nodes as put the first `low`
+    // value nodes of the file at the end of the first chunk of each side of
+    // the adjacency and the others into the second. The nodes that fill the
+    // first chunk are created through the library, as in the cases above.
+    // Returns the value nodes of the file in the order of their numbers.
+    std::vector<Spanned> save_values_across_chunks(const fs::path& file, const std::size_t numbers, const std::set<std::size_t>& removed, const std::size_t low)
+    {
+        zelph::io::OutputCollector  collector;
+        zelph::console::Interactive interactive(collector.sink());
+        auto* const                 graph = interactive.graph();
+        std::vector<Spanned>        held;
+        for (std::size_t i = 0; i < numbers; ++i)
+        {
+            const std::string& datatype = i % 2 == 0 ? xsd_string : xsd_integer;
+            const Node         value    = graph->literal("v" + std::to_string(i), datatype);
+            REQUIRE(value == (value_class | i));
+            if (removed.count(i) != 0) continue;
+            const Node as_object  = graph->fact(graph->node("s" + std::to_string(i)), graph->node("p"), {value});
+            const Node as_subject = graph->fact(value, graph->node("r"), {graph->node("t")});
+            held.push_back({{value, "v" + std::to_string(i), datatype, ""}, as_object, as_subject});
+        }
+        interactive.process(".cleanup");
+        REQUIRE(graph->literal_count() == held.size());
+        while (graph->node_map_state().entries + low < zelph::network::serialization::chunk_entries)
+            graph->var();
+        interactive.process(".save \"" + file.string() + "\"");
+        collector.clear();
+        interactive.process(".stat-file \"" + file.string() + "\"");
+        REQUIRE(any_output_contains(collector, "Left Chunks: 2"));
+        REQUIRE(any_output_contains(collector, "Right Chunks: 2"));
+        REQUIRE(any_output_contains(collector, "Value Chunks: 2"));
+        return held;
+    }
+
+    std::set<Node> nodes_of(const zelph::network::adjacency_set& adjacency)
+    {
+        return std::set<Node>(adjacency.begin(), adjacency.end());
+    }
+
+    // What a network holds of the value nodes `held` of such a file after a
+    // load that read every text, the left sides of those from `left_first`
+    // up to `left_last` in the order of their numbers, and the right sides
+    // of those from `right_first` up to `right_last`: the text of each,
+    // found by its content under its id; each side that was read, with the
+    // statements of this very value node on it, and no edge on a side that
+    // was not; and the node itself exactly where its left side was read.
+    // Every other one is no node: it is not counted, and no walk over the
+    // nodes meets it.
+    void check_texts_beyond_adjacency(const Zelph* const graph, const std::vector<Spanned>& held, const std::size_t left_first, const std::size_t left_last, const std::size_t right_first, const std::size_t right_last, const bool texts = true)
+    {
+        CHECK(graph->literal_count() == (texts ? held.size() : 0));
+        std::set<Node> existing;
+        for (std::size_t i = 0; i < held.size(); ++i)
+        {
+            const Held& value = held[i].value;
+            CAPTURE(value.lexical);
+            const bool left  = i >= left_first && i < left_last;
+            const bool right = i >= right_first && i < right_last;
+            CHECK(graph->exists(value.node) == left);
+            if (texts)
+            {
+                CHECK(graph->find_literal(value.lexical, value.datatype) == value.node);
+                CHECK(parts_of(graph, value.node).lexical == value.lexical);
+                CHECK(parts_of(graph, value.node).datatype == value.datatype);
+            }
+            else
+            {
+                // A load that left the value section out holds no text.
+                CHECK(graph->find_literal(value.lexical, value.datatype) == 0);
+                CHECK_FALSE(graph->literal_parts(value.node).has_value());
+            }
+            // The left side of a value node holds both of its statements,
+            // and the right side the one it is the subject of.
+            CHECK(nodes_of(graph->get_right(value.node)) == (left ? std::set<Node>{held[i].as_object, held[i].as_subject} : std::set<Node>{}));
+            CHECK(nodes_of(graph->get_left(value.node)) == (right ? std::set<Node>{held[i].as_subject} : std::set<Node>{}));
+            if (left) existing.insert(value.node);
+        }
+        std::set<Node> listed;
+        std::size_t    all = 0;
+        for (const Node node : graph->get_all_nodes_view())
+        {
+            ++all;
+            if (Zelph::is_literal(node)) CHECK(listed.insert(node).second);
+        }
+        CHECK(listed == existing);
+        CHECK(all == graph->count());
+    }
+
+    // The cases themselves, for a file of `numbers` literals without those
+    // of `removed`, with the first `low` value nodes in the first chunk of
+    // each side: `direct` and `blocks` are what the slots of such a network
+    // keep (Network::value_node_state).
+    void check_views_of_texts_beyond_adjacency(const std::string& name, const std::size_t numbers, const std::set<std::size_t>& removed, const std::size_t low, const std::uint64_t direct, const std::size_t blocks)
+    {
+        namespace dump_lines = zelph::test::wikidata_dump;
+        const fs::path file  = fs::temp_directory_path() / ("zelph_value_nodes_" + name + ".bin");
+        const fs::path saved = fs::temp_directory_path() / ("zelph_value_nodes_" + name + "_saved.bin");
+        const fs::path again = fs::temp_directory_path() / ("zelph_value_nodes_" + name + "_again.bin");
+        const fs::path dump  = dump_lines::write_lines("zelph_value_nodes_" + name, {dump_lines::entity("Q1", dump_lines::text("en", "one"), dump_lines::claim("P31", "Q2"))});
+        fs::remove(saved);
+        fs::remove(again);
+        const std::vector<Spanned> held = save_values_across_chunks(file, numbers, removed, low);
+        const std::size_t          all  = held.size();
+        REQUIRE(low < all);
+
+        const auto check_state = [&](const Zelph* const graph, const std::size_t entries, const bool texts = true)
+        {
+            const auto state = graph->value_node_state();
+            CHECK(state.slots == all);
+            CHECK(state.records == (texts ? all : 0));
+            CHECK(state.entries == entries);
+            CHECK(state.direct == direct);
+            CHECK(state.blocks == blocks);
+        };
+
+        // The view of the first chunk of each side: the adjacency of the
+        // first value nodes, and every text.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load-partial \"" + file.string() + "\" left=0 right=0");
+            check_texts_beyond_adjacency(graph, held, 0, low, 0, low);
+            // The array of the adjacency ends behind the last value node
+            // whose adjacency the view read.
+            check_state(graph, low);
+            CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+
+            // A statement over a literal whose node the view does not hold
+            // is refused, as before the text of the node was read.
+            const Node outside = held.back().value.node;
+            CHECK_THROWS_WITH(graph->fact(graph->node("x"), graph->node("q"), {outside}), doctest::Contains(("requested left node " + std::to_string(outside) + " does not exist").c_str()));
+            CHECK_FALSE(graph->exists(outside));
+        }
+
+        // The same view, a dump imported into it, which ends the partial
+        // mode of the session, and a save: the file holds every text and
+        // the adjacency of the first value nodes.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            interactive.process(".load-partial \"" + file.string() + "\" left=0 right=0");
+            interactive.process(".load \"" + dump.string() + "\"");
+            REQUIRE(dump_lines::entity_node(interactive, "Q1") != 0);
+            CHECK_NOTHROW(interactive.process(".save \"" + saved.string() + "\""));
+        }
+        // The load of that whole file holds what the view held, and is no
+        // view: .cleanup removes the nodes without a statement, which are
+        // the ones that fill the first chunk, and the network is saved.
+        Node kept = 0;
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load \"" + saved.string() + "\"");
+            check_texts_beyond_adjacency(graph, held, 0, low, 0, low);
+            check_state(graph, low);
+            const Node before = graph->count();
+
+            CHECK_NOTHROW(interactive.process(".cleanup"));
+            check_texts_beyond_adjacency(graph, held, 0, low, 0, low);
+            CHECK(graph->count() < before);
+            // The subject, the statement and the value node of each of the
+            // first statements are still there.
+            CHECK(graph->count() > 3 * low);
+            CHECK(answer_of(collector, interactive, "s0 p X") == "s0 p \"v0\"^^xsd:string");
+
+            collector.clear();
+            CHECK_NOTHROW(interactive.process(".save \"" + again.string() + "\""));
+            kept = graph->count();
+            CHECK(any_event_contains(collector, "left size=" + std::to_string(kept) + ", right size=" + std::to_string(kept)));
+        }
+        // The file of that save is the network: the nodes it counted, and
+        // the first statement with its literal.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            interactive.process(".load \"" + again.string() + "\"");
+            CHECK(interactive.graph()->count() == kept);
+            check_texts_beyond_adjacency(interactive.graph(), held, 0, low, 0, low);
+            CHECK(answer_of(collector, interactive, "s0 p X") == "s0 p \"v0\"^^xsd:string");
+        }
+        fs::remove(saved);
+        fs::remove(again);
+
+        // The view of the second chunk of each side: the adjacency of the
+        // last value nodes, which the load reads ahead of every text. The
+        // value nodes below them come behind them, and the array of the
+        // adjacency reaches up to the last slot, with an entry without
+        // sides for each of the first value nodes.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load-partial \"" + file.string() + "\" left=1 right=1");
+            check_texts_beyond_adjacency(graph, held, low, all, low, all);
+            check_state(graph, all);
+            CHECK(graph->count() == all - low);
+            CHECK_THROWS(graph->fact(held.back().value.node, held.back().value.node, {held.front().value.node}));
+            CHECK_FALSE(graph->exists(held.front().value.node));
+        }
+        // The left sides of the second chunk and then the right sides of
+        // the first: the value nodes of the first chunk come behind those
+        // of the second, with one side each. Each of them stands at the
+        // slot of its number with the side that was read for it and with
+        // its text, so the view holds no value node without its text; the
+        // last value nodes exist, by their left sides, and the first do
+        // not.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load-partial \"" + file.string() + "\" left=1 right=0");
+            check_texts_beyond_adjacency(graph, held, low, all, 0, low);
+            check_state(graph, all);
+            CHECK_FALSE(any_event_contains(collector, "Value nodes without their texts"));
+        }
+        // The same two sides without the value section: a load that is told
+        // of no value assumes no slot, so the right sides of the first
+        // value nodes are late entries in each of the three files, and the
+        // only late thing of the load. The end of the load gives them their
+        // slots below the entries of the last value nodes, which move up,
+        // and the store keeps no record.
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load-partial \"" + file.string() + "\" left=1 right=0 values=none");
+            check_texts_beyond_adjacency(graph, held, low, all, 0, low, false);
+            check_state(graph, all, false);
+            CHECK(any_event_contains(collector, "Value nodes without their texts: " + std::to_string(all) + " (the load read 0 of the 2 chunks of the value section)"));
+        }
+        // A program that loads the view of the second chunks through the
+        // library is in no partial mode and saves it: the file holds the
+        // adjacency of the last value nodes and every text, and its whole
+        // load the same nodes.
+        {
+            Zelph                    z([](const zelph::io::OutputEvent&) {});
+            Zelph::BinChunkSelection selection;
+            selection.left           = {1};
+            selection.right          = {1};
+            selection.left_explicit  = true;
+            selection.right_explicit = true;
+            z.load_from_file(file.string(), selection, false);
+            check_texts_beyond_adjacency(&z, held, low, all, low, all);
+            REQUIRE_NOTHROW(z.save_to_file(saved.string()));
+        }
+        {
+            zelph::io::OutputCollector  collector;
+            zelph::console::Interactive interactive(collector.sink());
+            auto* const                 graph = interactive.graph();
+            interactive.process(".load \"" + saved.string() + "\"");
+            check_texts_beyond_adjacency(graph, held, low, all, low, all);
+            check_state(graph, all);
+            CHECK(graph->count() == all - low);
+        }
+        fs::remove(saved);
+        fs::remove(file);
+        dump_lines::remove_dump(dump);
+    }
+}
+
+// A view holds the text of every value node of its file, unless it leaves
+// chunks of the value section out, and the adjacency of those alone whose
+// chunks it reads. The two stand at the same slots, in two arrays, so a view
+// that holds the texts of many value nodes and the adjacency of a few has
+// slots without an entry of the adjacency: those behind the end of that
+// array, and those that an entry without sides fills below its end. A value
+// node of such a slot does not exist. Were the entry of one of these slots
+// an entry with two empty sides, the network would hold a value node that it
+// does not count: a statement over it would be written, .cleanup of the
+// network loaded from the saved view would remove it and count the nodes
+// below zero, and the save behind that would write an empty file and say
+// that it saved the network.
+//
+// A load reaches the slots in three ways, and the cases below take each of
+// them through the view of the first chunks, the session from that view to a
+// saved file, its load, .cleanup and a second save, and through the view of
+// the last chunks, which reads the adjacency of the last value nodes ahead of
+// every text. Here the file holds a value for every number below its literal
+// counter, so the load gives each number the slot that equals it before it
+// reads a chunk.
+TEST_CASE("value nodes: a value node whose text a view holds without its adjacency is no node, in a file with every number" * doctest::test_suite("slow"))
+{
+    check_views_of_texts_beyond_adjacency("texts_beyond_all", 16, {}, 6, 16, 0);
+}
+
+// The same for a file that lacks four of its sixteen numbers: the load gives
+// a slot to each value node as it meets it, and the values of the second
+// datatype come below those of the first, so they are late numbers that the
+// end of the load puts in their place. In the view of the last chunks, the
+// entries of the adjacency move up with that, past a slot each for the value
+// nodes below them.
+TEST_CASE("value nodes: a value node whose text a view holds without its adjacency is no node, in a file that lacks numbers" * doctest::test_suite("slow"))
+{
+    check_views_of_texts_beyond_adjacency("texts_beyond_gaps", 16, {2, 5, 8, 11}, 6, 2, 1);
+}
+
+// And for a file that lacks two of its 64 numbers: the load gives each
+// number the slot that equals it, as for a file with every number, and
+// closes the slots of the two at its end, which moves the entries and the
+// records above them down.
+TEST_CASE("value nodes: a value node whose text a view holds without its adjacency is no node, in a file that lacks a few numbers" * doctest::test_suite("slow"))
+{
+    check_views_of_texts_beyond_adjacency("texts_beyond_few", 64, {20, 41}, 30, 20, 1);
+}
+
 // A view may hold one side of the adjacency alone, and a program that loads
 // such a view through the library and saves it writes a file with that side
 // alone. A whole load of the file is no partial load, so every command is
@@ -3367,12 +4122,11 @@ TEST_CASE("value nodes: a file of one side of the adjacency loads whole, and its
 
 // --- what a load refuses -----------------------------------------------------------
 
-// The literal counter of a file bounds the ids of its value nodes. The array
-// of value nodes has an entry for each sequence number up to the highest one
-// it holds, so an id of the class far above every value node of the file
-// would make the load allocate an entry for each number below it. An id
-// from the counter upward is refused, and so is every id of the class in a
-// file whose header records no counter. A network without value nodes
+// The literal counter of a file bounds the ids of its value nodes: the
+// loaded network numbers its value nodes on from the counter, so a value node
+// of the file from the counter upward would share its id with one that is
+// created later. An id from the counter upward is refused, and so is every
+// id of the class in a file whose header records no counter. A network without value nodes
 // writes such a header, and its file holds no id of the class. The file
 // that holds one beside it is what an engine without value nodes saves from
 // a network that it loaded with value nodes: it writes them without their
@@ -3868,6 +4622,1005 @@ TEST_CASE("value nodes: threads that find and create literals at once get one no
     CHECK(highest == (value_class | (distinct.size() - 1)));
 }
 
+// --- the slots of the value nodes ------------------------------------------------
+
+// The records of the value store and the adjacency of the value nodes stand
+// in arrays that are dense over the value nodes a network holds, and both
+// hold a value node at its slot, to which its sequence number leads
+// (ValueSlots). A file keeps the ids of its value nodes, and a network that
+// was cut from another, or that removed value nodes before it was saved,
+// holds a few of the numbers below its literal counter: in arrays over the
+// sequence numbers, each of the other numbers took an entry as well.
+
+namespace
+{
+    using zelph::network::ValueSlots;
+
+    using NumberAtSlot = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+    // The numbers that have a slot, each with its slot, as a walk from `from`
+    // gives them: number by number, and run by run, which is to give the
+    // same.
+    NumberAtSlot walk(const ValueSlots& slots, const std::uint64_t from = 0)
+    {
+        NumberAtSlot seen;
+        for (ValueSlots::Cursor at(slots, from); !at.done(); at.next())
+            seen.emplace_back(at.sequence(), at.slot());
+
+        NumberAtSlot in_runs;
+        for (ValueSlots::Cursor at(slots, from); !at.done() && in_runs.size() <= seen.size(); at.skip_run())
+        {
+            for (std::uint64_t i = 0; i < at.run(); ++i)
+                in_runs.emplace_back(at.sequence() + i, at.slot() + i);
+        }
+        CHECK(in_runs == seen);
+        return seen;
+    }
+
+    // The numbers of `sorted` from `from` upward, each with its rank among
+    // all of them: what a walk is to give.
+    NumberAtSlot ranked(const std::vector<std::uint64_t>& sorted, const std::uint64_t from = 0)
+    {
+        NumberAtSlot expected;
+        for (std::size_t rank = 0; rank < sorted.size(); ++rank)
+            if (sorted[rank] >= from) expected.emplace_back(sorted[rank], rank);
+        return expected;
+    }
+}
+
+// A network that removed no value node and was cut from no other has the
+// numbers from 0 onward without a gap. For it the slots are to cost what
+// arrays over the sequence numbers cost: the slot of a number is the number,
+// found by one comparison, and no bitmap is kept.
+TEST_CASE("value slots: numbers without a gap stand at the slot that equals them, and keep no bitmap")
+{
+    ValueSlots slots;
+    CHECK(slots.slot_of(0) == ValueSlots::none);
+    for (std::uint64_t number = 0; number < 2000; ++number)
+        REQUIRE(slots.take(number) == number);
+    CHECK(slots.count() == 2000);
+    CHECK(slots.direct() == 2000);
+    CHECK(slots.blocks() == 0);
+    CHECK(slots.slot_of(1999) == 1999);
+    CHECK(slots.slot_of(2000) == ValueSlots::none);
+
+    // A number that has its slot takes no second one.
+    CHECK(slots.take(7) == 7);
+    CHECK(slots.count() == 2000);
+
+    slots.clear();
+    CHECK(slots.count() == 0);
+    CHECK(slots.direct() == 0);
+    CHECK(slots.slot_of(0) == ValueSlots::none);
+}
+
+// Behind the first number that is missing, a number stands at its rank, the
+// count of the numbers below it that have a slot. The numbers here lie in
+// every word of a block and in several blocks, behind five numbers without a
+// gap: a rank that counted the words of a block wrongly, or took the slot of
+// the first number of a block from the wrong place, would give two numbers
+// one slot, and with it the record of one literal to the node of another.
+TEST_CASE("value slots: behind a gap the slot of a number is its rank among the numbers that have one")
+{
+    std::vector<std::uint64_t> numbers{0, 1, 2, 3, 4};
+    for (std::uint64_t number = 7; number < 3000; number += 3)
+        numbers.push_back(number);
+    // Every number of a word, the last number of a block beside the first of
+    // the next, and two numbers far above, the highest that a value node has
+    // among them.
+    for (std::uint64_t number = 3072; number < 3136; ++number)
+        numbers.push_back(number);
+    numbers.push_back(3583);
+    numbers.push_back(3584);
+    const std::size_t   near = numbers.size();
+    const std::uint64_t far  = (std::uint64_t{1} << 40) + 3;
+    numbers.push_back(far);
+    numbers.push_back(ValueStore::id_payload);
+
+    ValueSlots slots;
+    // Each number up to 3699 has its rank as its slot, or none.
+    const auto check_near = [&]
+    {
+        std::size_t next = 0;
+        for (std::uint64_t number = 0; number < 3700; ++number)
+        {
+            const bool held = next < near && numbers[next] == number;
+            REQUIRE(slots.slot_of(number) == (held ? next : ValueSlots::none));
+            if (held) ++next;
+        }
+    };
+
+    // The blocks of the numbers up to 3584 follow one another, and each is
+    // found by its place among them. The two numbers far above leave
+    // stretches without a block, and from then on a block is found through
+    // the hash map: the ranks are the same either way.
+    for (std::size_t rank = 0; rank < near; ++rank)
+        REQUIRE(slots.take(numbers[rank]) == rank);
+    check_near();
+    CHECK(slots.slot_of(far) == ValueSlots::none);
+    for (std::size_t rank = near; rank < numbers.size(); ++rank)
+        REQUIRE(slots.take(numbers[rank]) == rank);
+    check_near();
+    CHECK(slots.count() == numbers.size());
+    CHECK(slots.direct() == 5);
+
+    CHECK(slots.slot_of(far) == numbers.size() - 2);
+    CHECK(slots.slot_of(far - 1) == ValueSlots::none);
+    CHECK(slots.slot_of(far + 1) == ValueSlots::none);
+    CHECK(slots.slot_of(ValueStore::id_payload) == numbers.size() - 1);
+    CHECK(slots.slot_of(ValueStore::id_payload - 1) == ValueSlots::none);
+
+    // A number that has its slot takes no second one.
+    CHECK(slots.take(7) == 5);
+    CHECK(slots.take(far) == numbers.size() - 2);
+    CHECK(slots.count() == numbers.size());
+
+    // A load asks for the numbers of its file in runs that ascend, and each
+    // run begins anew below the number asked for last, as the values of the
+    // next datatype do: a number is led to its slot from wherever the one
+    // before it led, forward by a block or by many, and back.
+    for (const std::size_t rank : std::vector<std::size_t>{near - 1, 7, 6, 300, 5, near, near + 1, 40, 900, 0, near - 2, near + 1, 170})
+    {
+        CAPTURE(rank);
+        CHECK(slots.take(numbers[rank]) == rank);
+    }
+    CHECK(slots.take(6) == ValueSlots::none);
+    CHECK(slots.take(far - 1) == ValueSlots::none);
+    CHECK(slots.take(5000) == ValueSlots::none);
+    CHECK(slots.take(numbers[near - 1]) == near - 1);
+    CHECK(slots.count() == numbers.size());
+
+    SUBCASE("a block exists only where one of its numbers has a slot")
+    {
+        std::set<std::uint64_t> blocks;
+        for (const std::uint64_t number : numbers)
+            if (number >= slots.direct()) blocks.insert(number / ValueSlots::block_size);
+        // Eight blocks up to the number 3584, and one for each of the two
+        // numbers far above.
+        CHECK(blocks.size() == 10);
+        CHECK(slots.blocks() == blocks.size());
+    }
+
+    SUBCASE("a walk gives the numbers in ascending order, each with its slot")
+    {
+        CHECK(walk(slots) == ranked(numbers));
+    }
+
+    SUBCASE("a walk begins at the first number that is not below the one it is given")
+    {
+        for (const std::uint64_t from : std::vector<std::uint64_t>{1, 4, 5, 6, 7, 8, 511, 512, 513, 2998, 2999, 3000, 3071, 3072, 3100, 3135, 3136, 3583, 3584, 3585, far - 1, far, far + 1, ValueStore::id_payload})
+        {
+            CAPTURE(from);
+            CHECK(walk(slots, from) == ranked(numbers, from));
+        }
+        CHECK(walk(slots, ValueSlots::none).empty());
+    }
+
+    // A finger leads the same numbers to their slots, asked for as the
+    // chunks of a save ask: in ascending order with numbers left out
+    // between, and over again from a number below the last one. The blocks
+    // of these numbers do not stand in a row, so the finger finds each
+    // block from the one before it, forward and back.
+    {
+        ValueSlots::Finger finger(slots);
+        std::size_t        wrong = 0;
+        for (std::size_t start = 0; start < 7; ++start)
+            for (std::size_t rank = start; rank < numbers.size(); rank += 7)
+                if (finger.slot_of(numbers[rank]) != rank) ++wrong;
+        CHECK(wrong == 0);
+    }
+}
+
+// A save asks for the slot of each value it writes, and the values of a
+// chunk, which are those of one datatype, lie as far apart as the datatypes
+// of the network take turns. Where the blocks of the bitmap stand in a row,
+// a finger answers for a number in a block that lacks no number from the
+// slot of the block's first number alone, and for a number in any other
+// block from the block, as a lookup does: both are to give the rank.
+TEST_CASE("value slots: a finger leads each number to its slot, in blocks that lack no number as in those that lack some")
+{
+    // 0 and 1 stand at their own slot, 2 is missing, and of the numbers from
+    // 3 to 2999 all have a slot but 1700: the blocks of the 512 numbers from
+    // 512, from 1024 and from 2048 lack no number, and the three around
+    // them do.
+    std::vector<std::uint64_t> numbers{0, 1};
+    for (std::uint64_t number = 3; number < 3000; ++number)
+        if (number != 1700) numbers.push_back(number);
+
+    ValueSlots slots;
+    for (const std::uint64_t number : numbers)
+        slots.take(number);
+    REQUIRE(slots.direct() == 2);
+    REQUIRE(slots.count() == numbers.size());
+
+    // Each stride is what a number of datatypes that take turns gives: the
+    // numbers of a chunk one after the other, a few to a block, or a block
+    // and more apart; and each chunk begins below the end of the one before.
+    for (const std::size_t stride : std::vector<std::size_t>{1, 7, 211, 701})
+    {
+        CAPTURE(stride);
+        ValueSlots::Finger finger(slots);
+        std::size_t        wrong = 0;
+        for (std::size_t start = 0; start < stride && start < 40; ++start)
+            for (std::size_t rank = start; rank < numbers.size(); rank += stride)
+                if (finger.slot_of(numbers[rank]) != rank) ++wrong;
+        CHECK(wrong == 0);
+    }
+}
+
+// A save reads every value node of a network several times, in the order of
+// the numbers: for each side of the adjacency, for the plan of the value
+// section and for each filling of its buffer. Arrays over the sequence
+// numbers allow a loop that counts; a walk that is asked for each number by
+// itself costs several times that for each of them. So a walk hands out the
+// numbers that follow one another in one piece, a run, which a loop passes by
+// counting: the numbers that stand at their own slot are one run, and behind
+// them each stretch of numbers within a word of the bitmap.
+TEST_CASE("value slots: a walk hands out the numbers that follow one another as one run")
+{
+    // Three numbers at their own slot; behind the gap two stretches and a
+    // single number within a word, the last number of a word beside the first
+    // two of the next, a word of which every number has a slot, and a number
+    // far behind.
+    std::vector<std::uint64_t> numbers{0, 1, 2, 5, 6, 8, 10, 11, 12, 63, 64, 65};
+    for (std::uint64_t number = 128; number < 192; ++number)
+        numbers.push_back(number);
+    numbers.push_back(100000);
+
+    ValueSlots slots;
+    for (const std::uint64_t number : numbers)
+        slots.take(number);
+    REQUIRE(slots.direct() == 3);
+    REQUIRE(slots.count() == numbers.size());
+
+    // Each run as its first slot, its first number and its length.
+    using Runs      = std::vector<std::array<std::uint64_t, 3>>;
+    const auto runs = [&](const std::uint64_t from)
+    {
+        Runs seen;
+        for (ValueSlots::Cursor at(slots, from); !at.done() && seen.size() < 100; at.skip_run())
+            seen.push_back({at.slot(), at.sequence(), at.run()});
+        return seen;
+    };
+    CHECK(runs(0) == Runs{{0, 0, 3}, {3, 5, 2}, {5, 8, 1}, {6, 10, 3}, {9, 63, 1}, {10, 64, 2}, {12, 128, 64}, {76, 100000, 1}});
+
+    // A walk that begins within a run hands out the rest of it, at the
+    // numbers that stand at their own slot as behind them.
+    CHECK(runs(1) == Runs{{1, 1, 2}, {3, 5, 2}, {5, 8, 1}, {6, 10, 3}, {9, 63, 1}, {10, 64, 2}, {12, 128, 64}, {76, 100000, 1}});
+    CHECK(runs(3) == Runs{{3, 5, 2}, {5, 8, 1}, {6, 10, 3}, {9, 63, 1}, {10, 64, 2}, {12, 128, 64}, {76, 100000, 1}});
+    CHECK(runs(11) == Runs{{7, 11, 2}, {9, 63, 1}, {10, 64, 2}, {12, 128, 64}, {76, 100000, 1}});
+    CHECK(runs(150) == Runs{{34, 150, 42}, {76, 100000, 1}});
+    CHECK(runs(191) == Runs{{75, 191, 1}, {76, 100000, 1}});
+    CHECK(runs(100001).empty());
+
+    // An array that ends within a run bounds what a loop reads of it.
+    const ValueSlots::Cursor whole_word(slots, 128);
+    CHECK(whole_word.run_end(1000) == 76);
+    CHECK(whole_word.run_end(20) == 20);
+    const ValueSlots::Cursor own_slots(slots);
+    CHECK(own_slots.run_end(1000) == 3);
+    CHECK(own_slots.run_end(2) == 2);
+
+    CHECK(walk(slots) == ranked(numbers));
+}
+
+// A slice keeps a few value nodes of a network that may have a billion of
+// them, and the header of a file may give any counter. What the slots cost
+// follows the numbers that have one and not the numbers between them: two
+// numbers take a block each, however far apart they lie.
+TEST_CASE("value slots: a range of numbers without a slot costs no block, however long it is")
+{
+    for (const std::uint64_t distance : std::vector<std::uint64_t>{600, std::uint64_t{1} << 20, std::uint64_t{1} << 41, ValueStore::id_payload - 3})
+    {
+        CAPTURE(distance);
+        ValueSlots slots;
+        CHECK(slots.take(3) == 0);
+        CHECK(slots.take(3 + distance) == 1);
+        CHECK(slots.count() == 2);
+        CHECK(slots.blocks() == 2);
+        // Each of the two is found through its own block, although no block
+        // stands for the numbers between them.
+        CHECK(slots.slot_of(3) == 0);
+        CHECK(slots.slot_of(3 + distance) == 1);
+        CHECK(slots.slot_of(3 + distance / 2) == ValueSlots::none);
+        CHECK(walk(slots) == NumberAtSlot{{3, 0}, {3 + distance, 1}});
+    }
+}
+
+namespace
+{
+    // An array over the slots with the late elements of a load beside it, as
+    // ValueSlots::order() moves them: the column it asks for. The elements
+    // are texts, and an empty one is gone, as a dead record is in the records
+    // of the value store and an entry without sides in the array of the
+    // adjacency.
+    struct TextColumn
+    {
+        std::vector<std::string>      array;
+        ValueSlots::Late<std::string> kept;
+
+        std::size_t size() const { return array.size(); }
+        bool        live(const std::size_t slot) const { return slot < array.size() && !array[slot].empty(); }
+        static bool gone(const std::string& text) { return text.empty(); }
+        void        extend(const std::size_t size) { array.resize(size); }
+        void        truncate(const std::size_t size) { array.resize(size); }
+        void        move(const std::size_t from, const std::size_t to)
+        {
+            array[to] = array[from];
+            // What a move leaves behind is the entry of a value node that
+            // exists, in the array of the adjacency, and a second copy of a
+            // record in the records: it is to be written again or cut off,
+            // and the mark shows where it is not.
+            array[from] = "left behind";
+        }
+        void                           put(const std::size_t slot, const std::string& text) { array[slot] = text; }
+        void                           vacate(const std::size_t slot) { array[slot].clear(); }
+        ValueSlots::Late<std::string>& late() { return kept; }
+
+        // What a load does with the element it reads for a number: at the
+        // slot of the number, behind elements that are gone where the array
+        // ends ahead of it, or kept under the number where that has no slot
+        // yet. Returns whether the number is a late one.
+        bool enter(ValueSlots& slots, const std::uint64_t number, const std::string& text)
+        {
+            const std::uint64_t slot = slots.take(number);
+            if (slot == ValueSlots::none)
+            {
+                kept.obtain(number, []
+                            { return std::string(); }) = text;
+                return true;
+            }
+            if (array.size() <= slot) array.resize(static_cast<std::size_t>(slot) + 1);
+            array[static_cast<std::size_t>(slot)] = text;
+            return false;
+        }
+    };
+
+    std::vector<std::string> texts_of(const std::vector<std::uint64_t>& numbers)
+    {
+        std::vector<std::string> texts;
+        for (const std::uint64_t number : numbers)
+            texts.push_back(std::to_string(number));
+        return texts;
+    }
+}
+
+// A load names the value nodes in the order of its file: the values of a
+// chunk are those of one datatype, and a view may read them without the
+// adjacency, which would have given every slot in the order of the numbers
+// ahead of them. A number that comes below one with a slot takes none: a slot
+// in the order of the file would have to move with everything the load has
+// entered, and one at its rank would move every slot above it. What the load
+// reads for such a number is kept under the number, where every lookup of
+// the load finds it, and order() gives the number its slot and puts the
+// element in its place. A walk over the slots, which a save and every list of
+// the nodes make, meets the value nodes in the order of their numbers from
+// then on.
+TEST_CASE("value slots: a number that comes below one with a slot has none until order() puts it in its place")
+{
+    // Two runs of ascending numbers, as two datatypes bring them. The number
+    // 5000 lies above every number with a slot, and takes the next one.
+    const std::vector<std::uint64_t> arrival{10, 20, 700, 5, 15, 30, 5000};
+    ValueSlots                       slots;
+    TextColumn                       texts;
+    ValueSlots::Absent               absent;
+    std::vector<bool>                late;
+    for (const std::uint64_t number : arrival)
+        late.push_back(texts.enter(slots, number, std::to_string(number)));
+    CHECK(late == std::vector<bool>{false, false, false, true, true, true, false});
+
+    CHECK(slots.count() == 4);
+    CHECK(walk(slots) == NumberAtSlot{{10, 0}, {20, 1}, {700, 2}, {5000, 3}});
+    CHECK(texts.array == texts_of({10, 20, 700, 5000}));
+
+    // A late number has no slot, however often it is asked for, and its
+    // element is found under it.
+    CHECK(texts.kept.size() == 3);
+    for (const std::uint64_t number : std::vector<std::uint64_t>{5, 15, 30})
+    {
+        CAPTURE(number);
+        CHECK(slots.slot_of(number) == ValueSlots::none);
+        CHECK(slots.take(number) == ValueSlots::none);
+        REQUIRE(texts.kept.find(number) != nullptr);
+        CHECK(*texts.kept.find(number) == std::to_string(number));
+        CHECK(*std::as_const(texts.kept).find(number) == std::to_string(number));
+    }
+    CHECK(slots.count() == 4);
+    CHECK(texts.kept.size() == 3);
+    CHECK(texts.kept.find(6) == nullptr);
+    CHECK(texts.kept.find(700) == nullptr);
+    CHECK(std::as_const(texts.kept).find(14) == nullptr);
+
+    const std::vector<std::uint64_t> sorted{5, 10, 15, 20, 30, 700, 5000};
+
+    SUBCASE("order() gives each late number its rank, and the elements move with the slots")
+    {
+        slots.order(texts, absent);
+        CHECK(slots.count() == sorted.size());
+        CHECK(walk(slots) == ranked(sorted));
+        for (std::size_t rank = 0; rank < sorted.size(); ++rank)
+            CHECK(slots.slot_of(sorted[rank]) == rank);
+        CHECK(slots.slot_of(6) == ValueSlots::none);
+        CHECK(texts.array == texts_of(sorted));
+        CHECK(texts.kept.empty());
+
+        // A second order() finds nothing to do.
+        slots.order(texts, absent);
+        CHECK(walk(slots) == ranked(sorted));
+        CHECK(texts.array == texts_of(sorted));
+
+        // A number above them all is appended again, and one below them is a
+        // late one again, which the next order() puts in its place.
+        CHECK_FALSE(texts.enter(slots, 6000, "6000"));
+        CHECK(slots.slot_of(6000) == 7);
+        CHECK(texts.enter(slots, 6, "6"));
+        slots.order(texts, absent);
+        CHECK(walk(slots) == ranked({5, 6, 10, 15, 20, 30, 700, 5000, 6000}));
+        CHECK(texts.array == texts_of({5, 6, 10, 15, 20, 30, 700, 5000, 6000}));
+    }
+
+    SUBCASE("either array may come first")
+    {
+        slots.order(absent, texts);
+        CHECK(walk(slots) == ranked(sorted));
+        CHECK(texts.array == texts_of(sorted));
+    }
+
+    // The two arrays of a network stand at the same slots and need not hold
+    // the same value nodes: a view reads the adjacency of some and the texts
+    // of others. An array is extended as far as its last element moves, and
+    // a slot that it is extended by, or that a number without an element in
+    // this array takes, holds an element that is gone: in the array of the
+    // adjacency, anything else there is a value node that the network does
+    // not hold.
+    SUBCASE("an array that ends ahead of the last slot is extended by elements that are gone, as far as its own last element moves")
+    {
+        // Elements for the numbers 10 and 20 alone, which stand at the slots
+        // 0 and 1 and move to the slots 1 and 3.
+        TextColumn other;
+        other.array = {"ten", "twenty"};
+        slots.order(texts, other);
+        CHECK(texts.array == texts_of(sorted));
+        CHECK(other.array == std::vector<std::string>{"", "ten", "", "twenty"});
+    }
+
+    SUBCASE("a late element above the array extends it to its own slot")
+    {
+        // An element for the number 10, and a late one for the number 30,
+        // which takes the slot 4.
+        TextColumn other;
+        other.array                                  = {"ten"};
+        other.kept.obtain(30, []
+                          { return std::string(); }) = "thirty";
+        slots.order(texts, other);
+        CHECK(texts.array == texts_of(sorted));
+        CHECK(other.array == std::vector<std::string>{"", "ten", "", "", "thirty"});
+        CHECK(other.kept.empty());
+    }
+
+    SUBCASE("an array ends behind its last element that is not gone")
+    {
+        // The elements of the numbers 700 and 5000 are gone, and so is the
+        // late one of the number 30: nothing stands behind the number 20.
+        TextColumn other;
+        other.array = {"ten", "twenty", "", ""};
+        other.kept.obtain(30, []
+                          { return std::string(); });
+        slots.order(texts, other);
+        CHECK(other.array == std::vector<std::string>{"", "ten", "", "twenty"});
+    }
+
+    SUBCASE("an array gives up the elements at its end that are gone")
+    {
+        // An element for the number 10, and elements that are gone for 20
+        // and 700: the one moves behind the late number 5, and the array
+        // ends behind it.
+        TextColumn other;
+        other.array = {"ten", "", ""};
+        slots.order(texts, other);
+        CHECK(texts.array == texts_of(sorted));
+        CHECK(other.array == std::vector<std::string>{"", "ten"});
+
+        // An array that holds nothing but elements that are gone from the
+        // lowest late number upward moves nothing, and ends behind its last
+        // element below that number which is not gone.
+        ValueSlots fresh;
+        TextColumn moved, kept;
+        for (const std::uint64_t number : std::vector<std::uint64_t>{1, 2, 3, 40, 50, 60, 45})
+            moved.enter(fresh, number, std::to_string(number));
+        kept.array = {"one", "", "", "", ""};
+        fresh.order(moved, kept);
+        CHECK(moved.array == texts_of({1, 2, 3, 40, 45, 50, 60}));
+        CHECK(kept.array == std::vector<std::string>{"one"});
+    }
+
+    SUBCASE("an array without an element stays empty")
+    {
+        TextColumn other;
+        slots.order(texts, other);
+        CHECK(texts.array == texts_of(sorted));
+        CHECK(other.array.empty());
+    }
+
+    SUBCASE("the elements below the lowest late number stay where they are")
+    {
+        // A further late number above the three, and elements for every
+        // slot: the one of the number 5 alone stands below them.
+        ValueSlots fresh;
+        TextColumn array;
+        for (const std::uint64_t number : std::vector<std::uint64_t>{1, 2, 3, 40, 50, 60, 45})
+            array.enter(fresh, number, std::to_string(number));
+        fresh.order(array, absent);
+        CHECK(walk(fresh) == ranked({1, 2, 3, 40, 45, 50, 60}));
+        CHECK(array.array == texts_of({1, 2, 3, 40, 45, 50, 60}));
+    }
+}
+
+// A file of another writer may name its value nodes in any order, and a
+// manifest lists its chunks in the order of its author. Numbers that come in
+// descending order are late ones all but the first: each of them stands below
+// the one before it in the numbering, and several of them in one group of
+// the late numbers, where each new element comes ahead of the others.
+TEST_CASE("value slots: numbers that come in descending order stand in ascending order after order()")
+{
+    ValueSlots                 slots;
+    TextColumn                 texts;
+    ValueSlots::Absent         absent;
+    std::vector<std::uint64_t> sorted;
+    for (std::uint64_t i = 0; i < 300; ++i)
+    {
+        // Steps of 100 and of 1 by turns, so that some groups of 64 numbers
+        // hold one late number and others many.
+        const std::uint64_t number = i % 3 == 0 ? (300 - i) * 100 : (300 - i) * 100 + (i % 3) * 7;
+        CHECK(texts.enter(slots, number, std::to_string(number)) == (i != 0));
+        sorted.push_back(number);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(slots.count() == 1);
+    CHECK(texts.kept.size() == 299);
+
+    slots.order(texts, absent);
+    CHECK(walk(slots) == ranked(sorted));
+    CHECK(texts.array == texts_of(sorted));
+    for (std::size_t rank = 0; rank < sorted.size(); ++rank)
+        CHECK(slots.slot_of(sorted[rank]) == rank);
+}
+
+// The values of two datatypes that take turns leave no number out between
+// them. Once both are read, the network is one without a gap, and it is to
+// have the lookup of one: the bitmap that the first datatype left is given
+// up, and each number stands at the slot that equals it.
+TEST_CASE("value slots: numbers that fill every gap leave the slots without a bitmap")
+{
+    ValueSlots         slots;
+    TextColumn         texts;
+    ValueSlots::Absent absent;
+    for (std::uint64_t number = 0; number < 2000; number += 2)
+        REQUIRE_FALSE(texts.enter(slots, number, std::to_string(number)));
+    CHECK(slots.blocks() != 0);
+    CHECK(slots.direct() == 1);
+    for (std::uint64_t number = 1; number < 2000; number += 2)
+        REQUIRE(texts.enter(slots, number, std::to_string(number)) == (number != 1999));
+    // The number 1999 lies above every number with a slot.
+    CHECK(slots.count() == 1001);
+
+    slots.order(texts, absent);
+    CHECK(slots.count() == 2000);
+    CHECK(slots.direct() == 2000);
+    CHECK(slots.blocks() == 0);
+    REQUIRE(texts.array.size() == 2000);
+    for (std::uint64_t number = 0; number < 2000; ++number)
+        REQUIRE(texts.array[static_cast<std::size_t>(number)] == std::to_string(number));
+}
+
+// The elements of the late numbers stand in groups of 64 numbers, each group
+// with a slab of its own that holds them in the order of the numbers and
+// grows in steps. An element that comes between two others moves the ones
+// above it, and a slab that is full moves into a larger one: each element is
+// to arrive there once, and to be given up once, whatever it owns. The
+// entries of the adjacency own their sets.
+TEST_CASE("value slots: the late elements of a group stand in the order of their numbers, each of them once")
+{
+    struct Counted
+    {
+        explicit Counted(const std::uint64_t n, std::size_t& alive)
+            : number(n), live(&alive)
+        {
+            ++*live;
+        }
+        Counted(Counted&& other) noexcept
+            : number(other.number), live(other.live)
+        {
+            ++*live;
+        }
+        Counted(const Counted&)            = delete;
+        Counted& operator=(const Counted&) = delete;
+        Counted& operator=(Counted&&)      = delete;
+        ~Counted() { --*live; }
+
+        std::uint64_t number;
+        std::size_t*  live;
+    };
+
+    std::size_t alive = 0;
+    {
+        ValueSlots::Late<Counted> late;
+        CHECK(late.empty());
+        CHECK(late.find(3) == nullptr);
+
+        // Every number of three groups, and a number each of two others far
+        // away, in a shuffled order.
+        std::vector<std::uint64_t> numbers;
+        for (std::uint64_t number = 128; number < 320; ++number)
+            numbers.push_back(number);
+        numbers.push_back(5);
+        numbers.push_back((std::uint64_t{1} << 50) + 63);
+        std::mt19937_64 random(20270101);
+        std::shuffle(numbers.begin(), numbers.end(), random);
+
+        for (std::size_t entered = 0; entered < numbers.size(); ++entered)
+        {
+            const std::uint64_t number = numbers[entered];
+            Counted&            made   = late.obtain(number, [&]
+                                                     { return Counted(number, alive); });
+            REQUIRE(made.number == number);
+            REQUIRE(late.size() == entered + 1);
+            REQUIRE(alive == entered + 1);
+            // Each one entered so far is found as itself.
+            if (entered % 16 == 0 || entered + 1 == numbers.size())
+            {
+                for (std::size_t i = 0; i <= entered; ++i)
+                {
+                    const Counted* const found = late.find(numbers[i]);
+                    REQUIRE(found != nullptr);
+                    REQUIRE(found->number == numbers[i]);
+                }
+            }
+        }
+        // A number that has its element gets that one again.
+        CHECK(late.obtain(200, [&]
+                          { return Counted(0, alive); })
+                  .number
+              == 200);
+        CHECK(late.size() == numbers.size());
+        CHECK(alive == numbers.size());
+        CHECK(late.find(127) == nullptr);
+        CHECK(late.find(320) == nullptr);
+        CHECK(late.find(6) == nullptr);
+
+        // The groups in the order of their keys, each with its numbers as
+        // bits and its elements in the order of the numbers.
+        std::sort(numbers.begin(), numbers.end());
+        std::vector<std::uint64_t> listed;
+        std::uint64_t              last_key = 0;
+        bool                       first    = true;
+        for (const auto& [key, group] : late.in_order())
+        {
+            CHECK((first || key > last_key));
+            first          = false;
+            last_key       = key;
+            std::size_t at = 0;
+            for (std::uint64_t bits = group->bits; bits != 0; bits &= bits - 1, ++at)
+            {
+                const std::uint64_t number = (key << 6) | static_cast<std::uint64_t>(std::countr_zero(bits));
+                CHECK(group->slab[at].number == number);
+                listed.push_back(number);
+            }
+        }
+        CHECK(listed == numbers);
+
+        std::size_t seen = 0;
+        late.for_each([&seen](const Counted&)
+                      { ++seen; });
+        CHECK(seen == numbers.size());
+
+        SUBCASE("a group that is released gives up its elements")
+        {
+            const auto groups = late.in_order();
+            REQUIRE(groups.size() == 5);
+            late.release(*groups[1].second);
+            CHECK(late.size() == numbers.size() - 64);
+            CHECK(alive == numbers.size() - 64);
+            CHECK(late.find(130) == nullptr);
+            CHECK(late.find(192) != nullptr);
+        }
+
+        SUBCASE("an emptied table holds nothing, and takes elements again")
+        {
+            late.clear();
+            CHECK(late.empty());
+            CHECK(alive == 0);
+            CHECK(late.find(200) == nullptr);
+            CHECK(late.obtain(200, [&]
+                              { return Counted(200, alive); })
+                      .number
+                  == 200);
+            CHECK(alive == 1);
+        }
+
+        SUBCASE("an element that cannot be made leaves the others as they were")
+        {
+            for (const std::uint64_t number : std::vector<std::uint64_t>{127, 320, 4, 70000})
+            {
+                CAPTURE(number);
+                CHECK_THROWS_AS(late.obtain(number, [&]() -> Counted
+                                            { throw std::runtime_error("no element"); }),
+                                std::runtime_error);
+                CHECK(late.find(number) == nullptr);
+            }
+            CHECK(late.size() == numbers.size());
+            CHECK(alive == numbers.size());
+            for (const std::uint64_t number : numbers)
+                REQUIRE(late.find(number)->number == number);
+        }
+    }
+    // The table gives up what it holds when it goes.
+    CHECK(alive == 0);
+}
+
+// A load that reads a value for every number below its literal counter knows
+// the slot of each number ahead of its first chunk: the number itself. With
+// the slots assumed, each element is written where it stays, in whatever
+// order the file names the numbers, and nothing is late. A load that met
+// every number confirms the slots, and one that did not closes those of the
+// numbers it left out, as a load does that was refused on its way or whose
+// file lacks a few numbers: the numbers that have an element in one of the
+// two arrays keep a slot, in the order of the numbers.
+TEST_CASE("value slots: slots that are assumed for every number below a count are found in any order, and closed where the load left numbers out")
+{
+    ValueSlots slots;
+    slots.assume(0);
+    CHECK_FALSE(slots.assumed());
+
+    slots.assume(1000);
+    CHECK(slots.assumed());
+    CHECK(slots.count() == 1000);
+    CHECK(slots.direct() == 1000);
+    CHECK(slots.blocks() == 0);
+    for (const std::uint64_t number : std::vector<std::uint64_t>{999, 0, 500, 1, 998})
+        CHECK(slots.take(number) == number);
+    CHECK(slots.count() == 1000);
+
+    SUBCASE("a load that met every number confirms them")
+    {
+        slots.confirm();
+        CHECK_FALSE(slots.assumed());
+        CHECK(slots.count() == 1000);
+        CHECK(slots.direct() == 1000);
+        // The next number is appended behind them.
+        CHECK(slots.take(1000) == 1000);
+        CHECK(slots.direct() == 1001);
+    }
+
+    SUBCASE("a load that left numbers out closes their slots, and the elements move down")
+    {
+        // The first array holds an element for the even numbers below 900
+        // without the number 0, the second for every third number: the
+        // numbers that neither holds lose their slot.
+        TextColumn first, second;
+        first.array.resize(900);
+        second.array.resize(1000);
+        std::vector<std::uint64_t> kept;
+        for (std::uint64_t number = 0; number < 1000; ++number)
+        {
+            const bool in_first  = number != 0 && number < 900 && number % 2 == 0;
+            const bool in_second = number % 3 == 0;
+            if (in_first) first.array[static_cast<std::size_t>(number)] = "a" + std::to_string(number);
+            if (in_second) second.array[static_cast<std::size_t>(number)] = "b" + std::to_string(number);
+            if (in_first || in_second) kept.push_back(number);
+        }
+        slots.order(first, second);
+        CHECK_FALSE(slots.assumed());
+        CHECK(slots.count() == kept.size());
+        CHECK(slots.direct() == 1);
+        CHECK(walk(slots) == ranked(kept));
+        CHECK(slots.slot_of(1) == ValueSlots::none);
+
+        std::vector<std::string> expected_first, expected_second;
+        for (const std::uint64_t number : kept)
+        {
+            expected_first.push_back(number != 0 && number < 900 && number % 2 == 0 ? "a" + std::to_string(number) : "");
+            expected_second.push_back(number % 3 == 0 ? "b" + std::to_string(number) : "");
+        }
+        // Each array ends behind its last element: the numbers 898 and 999.
+        while (!expected_first.empty() && expected_first.back().empty())
+            expected_first.pop_back();
+        CHECK(first.array == expected_first);
+        CHECK(second.array == expected_second);
+    }
+
+    SUBCASE("a load that read nothing leaves no slot")
+    {
+        TextColumn         texts;
+        ValueSlots::Absent absent;
+        slots.order(texts, absent);
+        CHECK(slots.count() == 0);
+        CHECK(slots.direct() == 0);
+        CHECK(slots.take(7) == 0);
+    }
+
+    SUBCASE("an emptied instance assumes nothing")
+    {
+        slots.clear();
+        CHECK_FALSE(slots.assumed());
+        CHECK(slots.count() == 0);
+        CHECK(slots.slot_of(3) == ValueSlots::none);
+    }
+}
+
+// The same against a reference, for sets of numbers that no case above
+// names: runs without a gap, single numbers, and numbers far apart, coming in
+// the order of the numbers, in a shuffled one, and in runs that lie across one
+// another as the values of several datatypes do. Each number brings an
+// element for one of two arrays or for both, some of them gone, as a view
+// reads the adjacency of some value nodes and the texts of others; in every
+// fourth round the slots are assumed ahead of the numbers. The seed is
+// fixed, and the claims hold for whatever order a shuffle makes of it.
+TEST_CASE("value slots: every set of numbers is led to its ranks, in whatever order the numbers come, and the two arrays follow" * doctest::test_suite("slow"))
+{
+    std::mt19937_64 random(20261231);
+    for (int round = 0; round < 240; ++round)
+    {
+        CAPTURE(round);
+        std::set<std::uint64_t> chosen;
+        std::uint64_t           number  = random() % 3;
+        const std::uint64_t     pieces  = 1 + random() % 30;
+        const bool              assumed = round % 4 == 3;
+        for (std::uint64_t piece = 0; piece < pieces; ++piece)
+        {
+            const std::uint64_t run = 1 + random() % (round % 2 == 0 ? 3 : 700);
+            for (std::uint64_t i = 0; i < run; ++i)
+                chosen.insert(number++);
+            // Assumed slots are those of a load that reads nearly every
+            // number: the numbers lie close together there.
+            number += !assumed && random() % 4 == 0 ? random() % (std::uint64_t{1} << 30) : random() % (assumed ? 5 : 900);
+        }
+        const std::vector<std::uint64_t> sorted(chosen.begin(), chosen.end());
+
+        // The order in which the numbers come.
+        std::vector<std::uint64_t> arrival = sorted;
+        if (round % 3 == 1)
+        {
+            std::shuffle(arrival.begin(), arrival.end(), random);
+        }
+        else if (round % 3 == 2)
+        {
+            const std::size_t                       runs = 2 + random() % 6;
+            std::vector<std::vector<std::uint64_t>> dealt(runs);
+            for (const std::uint64_t taken : sorted)
+                dealt[random() % runs].push_back(taken);
+            arrival.clear();
+            for (const auto& run : dealt)
+                arrival.insert(arrival.end(), run.begin(), run.end());
+        }
+
+        // What each number brings: an element, one that is gone, or none,
+        // for each of the two arrays, and something for one of them at
+        // least. In some rounds the second array gets nothing at all, or
+        // elements for the highest numbers alone.
+        const int                                                    second_kind = round % 5;
+        std::map<std::uint64_t, std::pair<std::string, std::string>> given;
+        std::map<std::uint64_t, std::pair<bool, bool>>               entered;
+        ValueSlots                                                   slots;
+        TextColumn                                                   first, second;
+        if (assumed) slots.assume(sorted.back() + 1 + random() % 3);
+        bool any_late = false;
+        for (const std::uint64_t taken : arrival)
+        {
+            bool in_first  = random() % 4 != 0;
+            bool in_second = second_kind == 0 ? false : second_kind == 1 ? taken * 2 > sorted.back()
+                                                                         : random() % 3 != 0;
+            if (!in_first && !in_second) in_first = true;
+            const std::string text_first  = in_first && random() % 8 != 0 ? "a" + std::to_string(taken) : "";
+            const std::string text_second = in_second && random() % 8 != 0 ? "b" + std::to_string(taken) : "";
+            // The second array first for every other number: either of the
+            // two may be the one that gives a number its slot.
+            if (taken % 2 == 0)
+            {
+                if (in_first) any_late = first.enter(slots, taken, text_first) || any_late;
+                if (in_second) any_late = second.enter(slots, taken, text_second) || any_late;
+            }
+            else
+            {
+                if (in_second) any_late = second.enter(slots, taken, text_second) || any_late;
+                if (in_first) any_late = first.enter(slots, taken, text_first) || any_late;
+            }
+            given[taken]   = {text_first, text_second};
+            entered[taken] = {in_first, in_second};
+        }
+        REQUIRE((!assumed || !any_late));
+
+        // Each element is found where the load put it.
+        for (const auto& [taken, texts] : given)
+        {
+            const std::uint64_t slot = slots.slot_of(taken);
+            if (slot != ValueSlots::none)
+            {
+                if (entered[taken].first) REQUIRE(first.array[static_cast<std::size_t>(slot)] == texts.first);
+                if (entered[taken].second) REQUIRE(second.array[static_cast<std::size_t>(slot)] == texts.second);
+            }
+            else
+            {
+                if (entered[taken].first) REQUIRE(*first.kept.find(taken) == texts.first);
+                if (entered[taken].second) REQUIRE(*second.kept.find(taken) == texts.second);
+            }
+        }
+
+        const std::size_t first_before  = first.array.size();
+        const std::size_t second_before = second.array.size();
+        slots.order(first, second);
+
+        // The numbers that keep a slot: every number of a load without
+        // assumed slots, and with them the numbers that have an element in
+        // one of the arrays.
+        std::vector<std::uint64_t> kept;
+        for (const std::uint64_t taken : sorted)
+            if (!assumed || !given[taken].first.empty() || !given[taken].second.empty()) kept.push_back(taken);
+
+        REQUIRE_FALSE(slots.assumed());
+        REQUIRE(first.kept.empty());
+        REQUIRE(second.kept.empty());
+        REQUIRE(slots.count() == kept.size());
+        REQUIRE(walk(slots) == ranked(kept));
+        for (std::size_t rank = 0; rank < kept.size(); ++rank)
+        {
+            REQUIRE(slots.slot_of(kept[rank]) == rank);
+            if (chosen.count(kept[rank] + 1) == 0) REQUIRE(slots.slot_of(kept[rank] + 1) == ValueSlots::none);
+        }
+
+        // Each array holds the element of each number at the slot of the
+        // number, and ends behind its last element that is not gone, where
+        // anything moved; an array of a load that met its numbers in
+        // ascending order stands as the load left it.
+        std::vector<std::string> expected_first, expected_second;
+        for (const std::uint64_t taken : kept)
+        {
+            expected_first.push_back(given[taken].first);
+            expected_second.push_back(given[taken].second);
+        }
+        if (assumed || any_late)
+        {
+            while (!expected_first.empty() && expected_first.back().empty())
+                expected_first.pop_back();
+            while (!expected_second.empty() && expected_second.back().empty())
+                expected_second.pop_back();
+        }
+        else
+        {
+            expected_first.resize(first_before);
+            expected_second.resize(second_before);
+        }
+        REQUIRE(first.array == expected_first);
+        REQUIRE(second.array == expected_second);
+
+        // The numbers below which none is missing.
+        std::uint64_t direct = 0;
+        while (direct < kept.size() && kept[static_cast<std::size_t>(direct)] == direct)
+            ++direct;
+        REQUIRE(slots.direct() == direct);
+        if (direct == kept.size()) REQUIRE(slots.blocks() == 0);
+
+        // The words of the numbers, as the walk that ends a load asks for
+        // them: the bits of the numbers with a slot, and the slots ahead.
+        for (int probe = 0; probe < 12; ++probe)
+        {
+            const std::uint64_t index = kept.empty() ? 0 : kept[random() % kept.size()] / 64 + random() % 3;
+            std::uint64_t       bits  = 0;
+            std::uint64_t       ahead = 0;
+            for (const std::uint64_t taken : kept)
+            {
+                if (taken < index * 64)
+                    ++ahead;
+                else if (taken < index * 64 + 64)
+                    bits |= std::uint64_t{1} << (taken - index * 64);
+            }
+            const ValueSlots::Word word = slots.word(index);
+            REQUIRE(word.bits == bits);
+            REQUIRE(word.ahead == ahead);
+        }
+    }
+}
+
 // --- the value store -------------------------------------------------------------
 
 // The value node's record occupies 16 bytes, and its widths bound what the
@@ -4014,7 +5767,7 @@ TEST_CASE("value store: an emptied store has its whole room again")
 
 // A file holds each value under the id it had in the session that saved it,
 // and the statements of the file name the node by that id. A load therefore
-// enters a value at the sequence number of its id, in the order of the
+// enters a value under the sequence number of its id, in the order of the
 // chunks, which is by datatype and not by id, and it sets the counter to that
 // of the file, so that the numbers between the values and the counter, which
 // took no value, are not given out again.
@@ -4126,6 +5879,417 @@ TEST_CASE("value store: a load enters each value under the id of its file")
     }
 }
 
+// The chunks of the value section hold the values of one datatype each, so a
+// load that reads them without the adjacency of their nodes meets the
+// sequence numbers in runs that lie across one another. Each value is found
+// from the moment it is entered, also one whose number has no slot yet
+// because it came below one that has. Once the load has read its chunks, the
+// records are put in the order of the numbers (ValueStore::order): the layout
+// of the value section, which a save makes in one pass over the records,
+// takes the values of a datatype in the order of their ids, and a file with
+// them in the order of the load would be another file.
+TEST_CASE("value store: values that come in the order of their datatypes are put in the order of their numbers")
+{
+    ValueStore        store;
+    const std::string a  = "http://example.org/a";
+    const std::string b  = "http://example.org/b";
+    const Node        id = ValueStore::id_class;
+
+    store.set_counter(1000);
+    const std::uint32_t first  = store.datatype_index(a);
+    const std::uint32_t second = store.datatype_index(b);
+
+    // The numbers 2, 7 and 600 of one datatype, then 0, 5, 9 and 900 of the
+    // other.
+    const std::vector<std::pair<std::uint64_t, std::uint32_t>> file{{2, first}, {7, first}, {600, first}, {0, second}, {5, second}, {9, second}, {900, second}};
+    // The numbers 2, 7, 600 and 900 come above every number before them and
+    // take a slot each; 0, 5 and 9 come below the number 600 and take none.
+    std::vector<std::uint64_t> taken;
+    for (const auto& [number, datatype] : file)
+        taken.push_back(store.load(id | number, datatype, 0, "v" + std::to_string(number)));
+    CHECK(taken == std::vector<std::uint64_t>{0, 1, 2, ValueSlots::none, ValueSlots::none, ValueSlots::none, 3});
+    CHECK(store.unsettled());
+    CHECK(store.slots().count() == 4);
+    CHECK(store.records() == 4);
+    CHECK(store.slot_of(id | 5) == ValueSlots::none);
+
+    const auto check_values = [&]
+    {
+        for (const auto& [number, datatype] : file)
+        {
+            CAPTURE(number);
+            const std::string& iri = datatype == first ? a : b;
+            ValueStore::Parts  parts;
+            REQUIRE(store.parts(id | number, parts));
+            CHECK(parts.lexical == "v" + std::to_string(number));
+            CHECK(parts.datatype == iri);
+            CHECK(store.find("v" + std::to_string(number), iri, "") == (id | number));
+        }
+        CHECK_FALSE(store.holds(id | 3));
+        CHECK_FALSE(store.holds(id | 601));
+        CHECK(store.size() == file.size());
+    };
+    check_values();
+
+    SUBCASE("a value whose number has no slot yet is refused a second time as any other")
+    {
+        const std::uint64_t bytes = store.text_bytes();
+        CHECK_THROWS_WITH_AS(store.load(id | 5, first, 0, "again"), ("value node " + std::to_string(id | 5) + " stands in the value section twice").c_str(), std::invalid_argument);
+        CHECK(store.find("again", a, "") == 0);
+        CHECK(store.text_bytes() == bytes);
+        check_values();
+    }
+
+    SUBCASE("a literal that another node holds is refused for such a number, and the store stays as it was")
+    {
+        const std::uint64_t bytes = store.text_bytes();
+        CHECK_THROWS_WITH_AS(store.load(id | 3, first, 0, "v7"),
+                             ("value nodes " + std::to_string(id | 7) + " and " + std::to_string(id | 3) + " hold the same literal, and a literal has a single node").c_str(),
+                             std::invalid_argument);
+        CHECK(store.text_bytes() == bytes);
+        check_values();
+        // The number holds no value, and takes one.
+        CHECK_NOTHROW(store.load(id | 3, second, 0, "v7"));
+        CHECK(store.find("v7", b, "") == (id | 3));
+        CHECK(store.size() == file.size() + 1);
+        store.order();
+        CHECK(store.records() == file.size() + 1);
+        CHECK(store.slot_of(id | 3) == 2);
+        CHECK(store.find("v7", b, "") == (id | 3));
+        CHECK(store.find("v7", a, "") == (id | 7));
+    }
+
+    SUBCASE("order() puts the records in the order of the numbers")
+    {
+        // The slots in the order of the numbers 0, 2, 5, 7, 9, 600 and 900.
+        store.order();
+        CHECK_FALSE(store.unsettled());
+        CHECK(store.slots().count() == file.size());
+        CHECK(store.records() == file.size());
+        {
+            const std::vector<std::uint64_t> sorted{0, 2, 5, 7, 9, 600, 900};
+            for (std::size_t rank = 0; rank < sorted.size(); ++rank)
+                CHECK(store.slot_of(id | sorted[rank]) == rank);
+        }
+        check_values();
+
+        // The section as a save lays it out and reads it: the values of each
+        // datatype in the order of their ids.
+        const auto all = [](const std::uint64_t)
+        { return true; };
+        const auto plan = store.plan_section(100, ValueStore::Limits{}.lexical_bytes, all);
+        REQUIRE(plan.chunks.size() == 2);
+        CHECK(plan.chunks[0].first == 2);
+        CHECK(plan.chunks[0].values == 3);
+        CHECK(plan.chunks[1].first == 0);
+        CHECK(plan.chunks[1].values == 4);
+        auto                       walk = store.walk_section(plan, 100, all);
+        std::vector<std::uint64_t> of_first, of_second;
+        // The walk hands each value out with its number: the text is the
+        // one of that number, now that the records have moved.
+        const auto text_of = [](const auto& value)
+        {
+            std::string text;
+            value.lexical_pieces([&text](const std::string_view piece)
+                                 { text.append(piece); });
+            return text;
+        };
+        walk.values(0, [&](const std::uint64_t sequence, const auto& value)
+                    {
+            of_first.push_back(sequence);
+            CHECK(text_of(value) == "v" + std::to_string(sequence)); });
+        walk.values(1, [&](const std::uint64_t sequence, const auto& value)
+                    {
+            of_second.push_back(sequence);
+            CHECK(text_of(value) == "v" + std::to_string(sequence)); });
+        CHECK(of_first == std::vector<std::uint64_t>{2, 7, 600});
+        CHECK(of_second == std::vector<std::uint64_t>{0, 5, 9, 900});
+
+        // A value created afterwards takes the counter, and the slot behind the
+        // seven.
+        CHECK(store.add("new", a, "") == (id | 1000));
+        CHECK(store.slots().slot_of(1000) == 7);
+        CHECK(store.records() == 8);
+    }
+}
+
+// A load knows, from the chunk directory of its file, how many values the
+// chunks hold that it is about to read. Where they are the values of every
+// number below the literal counter, or of all but one in 32, the store gives
+// each number the slot that equals it before the first value comes: the
+// records are then written where they stay, in whatever order the chunks
+// bring the numbers, and no number is a late one. That is the load of a
+// network without a gap, whole or as a view, which is to cost what it costs
+// with records over the sequence numbers. The end of the load confirms the
+// slots where every number got its value, and closes those of the numbers
+// that got none.
+TEST_CASE("value store: a load that reads a value for nearly every number below the counter writes each record where it stays")
+{
+    const std::string a  = "http://example.org/a";
+    const std::string b  = "http://example.org/b";
+    const Node        id = ValueStore::id_class;
+
+    // The values of 1000 numbers, without those that `missing` names, in the
+    // order of a file: the even numbers of one datatype, then the odd ones
+    // of the other.
+    const auto load = [&](ValueStore& store, const std::set<std::uint64_t>& missing)
+    {
+        store.set_counter(1000);
+        store.reserve(1000 - missing.size());
+        const std::uint32_t        first  = store.datatype_index(a);
+        const std::uint32_t        second = store.datatype_index(b);
+        std::vector<std::uint64_t> slots;
+        for (const std::uint64_t parity : {0, 1})
+            for (std::uint64_t number = parity; number < 1000; number += 2)
+                if (missing.count(number) == 0) slots.push_back(store.load(id | number, parity == 0 ? first : second, 0, "v" + std::to_string(number)));
+        return slots;
+    };
+    // Each value is found under its id and by its content, and the numbers
+    // without one hold none.
+    const auto check_values = [&](const ValueStore& store, const std::set<std::uint64_t>& missing)
+    {
+        for (std::uint64_t number = 0; number < 1000; ++number)
+        {
+            CAPTURE(number);
+            const std::string& datatype = number % 2 == 0 ? a : b;
+            ValueStore::Parts  parts;
+            if (missing.count(number) != 0)
+            {
+                REQUIRE_FALSE(store.holds(id | number));
+                REQUIRE(store.find("v" + std::to_string(number), datatype, "") == 0);
+                continue;
+            }
+            REQUIRE(store.parts(id | number, parts));
+            REQUIRE(parts.lexical == "v" + std::to_string(number));
+            REQUIRE(parts.datatype == datatype);
+            REQUIRE(store.find("v" + std::to_string(number), datatype, "") == (id | number));
+        }
+        CHECK(store.size() == 1000 - missing.size());
+    };
+    // The section as a save lays it out: the values of each datatype in the
+    // order of their ids.
+    const auto check_section = [&](const ValueStore& store, const std::set<std::uint64_t>& missing)
+    {
+        const auto all = [](const std::uint64_t)
+        { return true; };
+        const auto plan = store.plan_section(100000, ValueStore::Limits{}.lexical_bytes, all);
+        REQUIRE(plan.chunks.size() == 2);
+        auto walked = store.walk_section(plan, 100000, all);
+        for (std::size_t chunk = 0; chunk < 2; ++chunk)
+        {
+            std::vector<std::uint64_t> expected, written;
+            for (std::uint64_t number = chunk; number < 1000; number += 2)
+                if (missing.count(number) == 0) expected.push_back(number);
+            walked.values(chunk, [&](const std::uint64_t sequence, const auto& value)
+                          {
+                written.push_back(sequence);
+                std::string text;
+                value.lexical_pieces([&text](const std::string_view piece)
+                                     { text.append(piece); });
+                CHECK(text == "v" + std::to_string(sequence)); });
+            CHECK(written == expected);
+        }
+    };
+
+    SUBCASE("every number: the slot of each is the number, and nothing moves")
+    {
+        ValueStore                       store;
+        const std::vector<std::uint64_t> slots = load(store, {});
+        // The odd numbers come below the even ones, and each stands at its
+        // own slot all the same.
+        std::vector<std::uint64_t> expected;
+        for (const std::uint64_t parity : {0, 1})
+            for (std::uint64_t number = parity; number < 1000; number += 2)
+                expected.push_back(number);
+        CHECK(slots == expected);
+        CHECK(store.unsettled());
+        CHECK(store.slots().direct() == 1000);
+        check_values(store, {});
+
+        store.order();
+        CHECK_FALSE(store.unsettled());
+        CHECK(store.slots().count() == 1000);
+        CHECK(store.slots().direct() == 1000);
+        CHECK(store.slots().blocks() == 0);
+        CHECK(store.records() == 1000);
+        check_values(store, {});
+        check_section(store, {});
+        // The next value takes the counter, and the slot behind them.
+        CHECK(store.add("new", a, "") == (id | 1000));
+        CHECK(store.slot_of(id | 1000) == 1000);
+    }
+
+    SUBCASE("a few numbers without a value: their slots are closed, and the records above them move down")
+    {
+        // Three of a thousand, which is within one in 32: the first number,
+        // one in the middle of a segment of records, and the last. The
+        // records lie in several segments of 256.
+        const std::set<std::uint64_t>    missing{0, 300, 999};
+        ValueStore                       store;
+        const std::vector<std::uint64_t> slots = load(store, missing);
+        CHECK(slots.front() == 2);
+        CHECK(store.slots().direct() == 1000);
+        check_values(store, missing);
+
+        store.order();
+        CHECK_FALSE(store.unsettled());
+        CHECK(store.slots().count() == 997);
+        CHECK(store.slots().direct() == 0);
+        CHECK(store.slots().blocks() == 2);
+        CHECK(store.records() == 997);
+        CHECK(store.slot_of(id | 1) == 0);
+        CHECK(store.slot_of(id | 299) == 298);
+        CHECK(store.slot_of(id | 301) == 299);
+        CHECK(store.slot_of(id | 998) == 996);
+        CHECK(store.slot_of(id | 300) == ValueSlots::none);
+        check_values(store, missing);
+        check_section(store, missing);
+        CHECK(store.add("new", a, "") == (id | 1000));
+        CHECK(store.slot_of(id | 1000) == 997);
+        CHECK(store.records() == 998);
+    }
+
+    SUBCASE("more numbers without a value than one in 32: no slot is assumed")
+    {
+        // 32 of a thousand: the odd numbers come below the even ones and are
+        // late numbers, which the end of the load puts in their place.
+        std::set<std::uint64_t> missing;
+        for (std::uint64_t number = 7; missing.size() < 32; number += 31)
+            missing.insert(number);
+        ValueStore                       store;
+        const std::vector<std::uint64_t> slots = load(store, missing);
+        CHECK(store.slots().direct() == 1);
+        CHECK(slots[1] == 1);
+        // Every odd number but the last, which lies above every number with
+        // a slot: 16 of the 500 are among the missing ones.
+        CHECK(std::count(slots.begin(), slots.end(), ValueSlots::none) == 483);
+        CHECK(slots.back() != ValueSlots::none);
+        CHECK(store.unsettled());
+        check_values(store, missing);
+
+        store.order();
+        CHECK(store.slots().count() == 968);
+        CHECK(store.slots().direct() == 7);
+        CHECK(store.records() == 968);
+        check_values(store, missing);
+        check_section(store, missing);
+    }
+
+    SUBCASE("a count that the values do not keep: the slots of the numbers that got none are closed")
+    {
+        // The load was told of a thousand values and is refused on its way,
+        // at the second value of a node: it leaves the 500 even numbers.
+        ValueStore store;
+        store.set_counter(1000);
+        store.reserve(1000);
+        const std::uint32_t datatype = store.datatype_index(a);
+        for (std::uint64_t number = 0; number < 1000; number += 2)
+            store.load(id | number, datatype, 0, "v" + std::to_string(number));
+        CHECK_THROWS_AS(store.load(id | 4, datatype, 0, "again"), std::invalid_argument);
+        CHECK(store.slots().count() == 1000);
+
+        store.order();
+        CHECK(store.slots().count() == 500);
+        CHECK(store.slots().direct() == 1);
+        CHECK(store.records() == 500);
+        for (std::uint64_t number = 0; number < 1000; ++number)
+        {
+            REQUIRE(store.holds(id | number) == (number % 2 == 0));
+            REQUIRE(store.slot_of(id | number) == (number % 2 == 0 ? number / 2 : ValueSlots::none));
+        }
+        CHECK(store.find("v998", a, "") == (id | 998));
+    }
+
+    SUBCASE("a load that is told of no value, or of more than the counter allows, assumes nothing")
+    {
+        ValueStore store;
+        store.set_counter(1000);
+        store.reserve(0);
+        CHECK_FALSE(store.unsettled());
+        store.reserve(1001);
+        CHECK_FALSE(store.unsettled());
+        CHECK(store.slots().count() == 0);
+    }
+}
+
+// The header of a file gives the literal counter, and a network numbers its
+// value nodes on from it, also where it lies far above the value nodes of
+// the file: a slice keeps the counter of the network it was cut from, and a
+// header may hold any number. The counter is a number and nothing else. The
+// value created at it stands directly behind the loaded ones, where records
+// over the sequence numbers took one for each number below the counter.
+TEST_CASE("value store: a value created after a load stands behind the loaded ones, wherever the counter is")
+{
+    const std::string a  = "http://example.org/a";
+    const Node        id = ValueStore::id_class;
+    for (const std::uint64_t counter : std::vector<std::uint64_t>{6, std::uint64_t{1} << 41, ValueStore::id_payload})
+    {
+        CAPTURE(counter);
+        ValueStore store;
+        store.set_counter(counter);
+        const std::uint32_t datatype = store.datatype_index(a);
+        store.load(id | 1, datatype, 0, "one");
+        store.load(id | 4, datatype, 0, "four");
+        CHECK(store.records() == 2);
+
+        CHECK(store.add("new", a, "") == (id | counter));
+        CHECK(store.counter() == counter + 1);
+        CHECK(store.records() == 3);
+        CHECK(store.slots().count() == 3);
+        CHECK(store.slots().slot_of(counter) == 2);
+        CHECK(store.find("new", a, "") == (id | counter));
+        ValueStore::Parts parts;
+        REQUIRE(store.parts(id | counter, parts));
+        CHECK(parts.lexical == "new");
+        CHECK_FALSE(store.holds(id | (counter - 1)));
+        REQUIRE(store.parts(id | 4, parts));
+        CHECK(parts.lexical == "four");
+
+        if (counter == ValueStore::id_payload)
+        {
+            // The value took the last sequence number that an id holds.
+            CHECK_THROWS_WITH_AS(store.add("more", a, ""), "the value store has given out every sequence number of a value node", std::length_error);
+            CHECK(store.size() == 3);
+        }
+        else
+        {
+            CHECK(store.add("more", a, "") == (id | (counter + 1)));
+            CHECK(store.records() == 4);
+        }
+    }
+}
+
+// A value node that is removed in a session leaves its record in place as a
+// dead one, and its slot with it: the arrays move no entry while a session
+// reads them. The value created next takes the slot behind the last one and
+// not the one that became free, and an emptied store gives all of them up.
+TEST_CASE("value store: a removed value keeps its slot, and the next value takes the one behind the last")
+{
+    ValueStore        store;
+    const std::string a  = "http://example.org/a";
+    const Node        id = ValueStore::id_class;
+    CHECK(store.add("zero", a, "") == id);
+    CHECK(store.add("one", a, "") == (id | 1));
+    CHECK(store.add("two", a, "") == (id | 2));
+
+    store.erase(id | 1);
+    CHECK(store.size() == 2);
+    CHECK(store.records() == 3);
+    CHECK(store.slots().count() == 3);
+    CHECK(store.slots().slot_of(1) == 1);
+    CHECK_FALSE(store.holds(id | 1));
+
+    CHECK(store.add("three", a, "") == (id | 3));
+    CHECK(store.records() == 4);
+    CHECK(store.slots().slot_of(3) == 3);
+    CHECK(store.slots().direct() == 4);
+    CHECK(store.slots().blocks() == 0);
+
+    store.clear();
+    CHECK(store.records() == 0);
+    CHECK(store.slots().count() == 0);
+}
+
 // The bounds of the store hold for a value that a file brings as for one
 // that a session creates: the record of a value has the same widths.
 TEST_CASE("value store: a load is held to the bounds of the store")
@@ -4195,8 +6359,18 @@ TEST_CASE("value store: the value section is laid out by datatype, in the order 
         Chunks chunks(plan.chunks.size());
         auto   walk = from.walk_section(plan, buffer_values, kept);
         for (std::size_t chunk = 0; chunk < plan.chunks.size(); ++chunk)
-            walk.values(chunk, [&](const std::uint64_t sequence)
-                        { chunks[chunk].push_back(sequence); });
+            walk.values(chunk, [&](const std::uint64_t sequence, const auto& value)
+                        {
+                chunks[chunk].push_back(sequence);
+                // The value that comes with a number is the one of that
+                // number: its text and its tag.
+                ValueStore::Parts parts;
+                REQUIRE(from.parts(ValueStore::id_class | sequence, parts));
+                std::string text;
+                value.lexical_pieces([&text](const std::string_view piece)
+                                     { text.append(piece); });
+                CHECK(text == parts.lexical);
+                CHECK(value.tag() == from.tag_of(sequence)); });
         return chunks;
     };
     // The same for every size of the buffer up to one that holds the whole
@@ -4338,6 +6512,67 @@ TEST_CASE("value store: the value section is laid out by datatype, in the order 
             CHECK(plan.chunks[chunk].values == expected[chunk].size());
         }
         CHECK(read(many, plan, kept) == expected);
+    }
+
+    // Behind a gap, a value is led from its number to its record once more
+    // when its chunk is written, by the finger that a walk keeps for all of
+    // its chunks. Each value that a walk hands out is held against the value
+    // that a lookup finds under its number (values_of).
+    SUBCASE("the values behind a gap are the ones of their numbers, in blocks that lack no number and in blocks that lack some")
+    {
+        // The numbers below 3000 without 2 and 1700, as a load enters them:
+        // 0 and 1 stand at their own slot, and the blocks of the 512
+        // numbers from 512, from 1024 and from 2048 lack none. The values
+        // of 211 datatypes take turns, so those of a chunk lie 211 numbers
+        // apart, two or three to a block, and each chunk begins below the
+        // end of the one before it.
+        ValueStore gapped;
+        gapped.set_counter(3000);
+        gapped.reserve(2998);
+        std::vector<std::uint32_t> datatypes;
+        for (int datatype = 0; datatype < 211; ++datatype)
+            datatypes.push_back(gapped.datatype_index("http://example.org/datatype/" + std::to_string(datatype)));
+        Chunks expected(211);
+        for (std::uint64_t datatype = 0; datatype < 211; ++datatype)
+        {
+            for (std::uint64_t number = datatype; number < 3000; number += 211)
+            {
+                if (number == 2 || number == 1700) continue;
+                gapped.load(id | number, datatypes[datatype], 0, "v" + std::to_string(number));
+                expected[datatype].push_back(number);
+            }
+        }
+        gapped.order();
+        REQUIRE(gapped.size() == 2998);
+
+        const ValueStore::SectionPlan plan = gapped.plan_section(100000, ValueStore::Limits{}.lexical_bytes, all);
+        REQUIRE(plan.chunks.size() == 211);
+        CHECK(values_of(gapped, plan, 100000, all) == expected);
+        // A buffer that holds a few chunks at a time gathers them in as many
+        // walks.
+        CHECK(values_of(gapped, plan, 64, all) == expected);
+    }
+
+    SUBCASE("the values of blocks far apart are the ones of their numbers, in each chunk from the lowest number on")
+    {
+        // Six values of two datatypes in turn, 70,000 numbers apart: each
+        // has a block of its own, with none between them, and the second
+        // chunk begins below the last value of the first.
+        ValueStore sparse;
+        sparse.set_counter(400000);
+        sparse.reserve(6);
+        const std::uint32_t first  = sparse.datatype_index(a);
+        const std::uint32_t second = sparse.datatype_index(b);
+        for (const std::uint64_t number : {5, 140000, 280000})
+            sparse.load(id | number, first, 0, "v" + std::to_string(number));
+        for (const std::uint64_t number : {70000, 210000, 350000})
+            sparse.load(id | number, second, 0, "v" + std::to_string(number));
+        sparse.order();
+        REQUIRE(sparse.size() == 6);
+
+        const ValueStore::SectionPlan plan = sparse.plan_section(100000, ValueStore::Limits{}.lexical_bytes, all);
+        REQUIRE(plan.chunks.size() == 2);
+        CHECK(read(sparse, plan, all) == Chunks{{5, 140000, 280000}, {70000, 210000, 350000}});
     }
 }
 

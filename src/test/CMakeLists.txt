@@ -237,6 +237,26 @@ target_include_directories(zelph_value_store_probe PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_link_libraries(zelph_value_store_probe PRIVATE unordered_dense::unordered_dense)
 add_test(NAME value_store_allocates_nothing_before_its_first_value COMMAND zelph_value_store_probe)
 
+# The same program counts what the store allocates for values whose sequence
+# numbers lie apart: the records are dense over the values it holds, so the
+# numbers between two values, and those below the literal counter of a file,
+# cost no allocation.
+add_test(NAME value_store_allocates_for_the_values_it_holds COMMAND zelph_value_store_probe slots)
+
+# And it follows the bytes that the store holds while a load brings the values
+# of a file by datatype, below one another, and puts them in the order of
+# their sequence numbers at its end: the highest point of such a load lies no
+# more than a tenth above what it holds afterwards, so the store keeps no
+# second copy of its records on the way. The probe counts the bytes that the
+# store has from the allocation functions, and not the resident size of a
+# process. An allocator returns memory to the system in whole pages, and where
+# many datatypes take turns, the groups of late records that share a page lie
+# far apart in the numbering: the page goes back once the pass at the end of
+# the load has emptied all of them, and the resident size may hold the records
+# twice until then (mkdocs/docs/rdf-spec/costs.md, "What a gap costs a lookup
+# and a load").
+add_test(NAME value_store_load_holds_no_second_copy COMMAND zelph_value_store_probe late)
+
 # --- the instruction set the build may use -----------------------------------
 
 if (ZELPH_TARGET_IS_X86_64 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -47,16 +47,6 @@ along with zelph. If not, see <https://www.gnu.org/licenses/>.
 #include <utility>
 #include <vector>
 
-// Keeps a function out of line: the half of a reader that the hot path invokes
-// solely in the rare state, and which would otherwise grow the reader that
-// every call pays for. Written per compiler, as MSVC is unaware of the GNU
-// attribute.
-#if defined(_MSC_VER) && !defined(__clang__)
-    #define ZELPH_NOINLINE __declspec(noinline)
-#else
-    #define ZELPH_NOINLINE [[gnu::noinline]]
-#endif
-
 // Keeps a reader of the graph inline wherever it is called. Once the node map
 // has missed, a lookup (Network::entry_of) tests whether the node is a value
 // node and calls into the array of value nodes, and that call weighs enough
@@ -95,7 +85,7 @@ namespace zelph::network
     // each side of the entries that hold it.
     //
     // A value node (Network::is_literal) has no entry in the map: its two
-    // sides stand in a value_node_array, at its sequence number.
+    // sides stand in a value_node_array, at its slot.
     struct node_entry
     {
         adjacency_set left;
@@ -104,17 +94,34 @@ namespace zelph::network
     using node_map = ankerl::unordered_dense::segmented_map<Node, node_entry>;
 
     // The adjacency of the value nodes, kept apart from the node map: one
-    // entry for each sequence number the value store has given out, at that
-    // number, so the entry carries no key and costs no bucket (32 bytes,
-    // where a node map entry takes 40 and a share of the bucket array). The
-    // array grows by segments of a fixed size and never moves an entry. The
-    // entry of a value node that is gone, or of a sequence number that no
-    // node took, holds two absent sides (adjacency_set::absent()) and stays
-    // in place until the store is emptied, as its record does
-    // (ValueStore::erase). An entry with one absent side is that of a value
-    // node of which a partial load read the other side alone, as in the
-    // node map. A load gives the array an entry up to the highest sequence
-    // number among the value nodes whose adjacency it reads.
+    // entry for each value node that the network holds, at the slot of the
+    // node, so the entry carries no key and costs no bucket (32 bytes, where
+    // a node map entry takes 40 and a share of the bucket array). The slots
+    // are dense over the value nodes of the network and follow the order of
+    // their sequence numbers (ValueSlots): the slot of a value node is its
+    // sequence number where no number below it is missing, and its rank
+    // among the numbers that have a slot otherwise, so a sequence number
+    // that no value node of the network has costs no entry. The record of
+    // the value store stands at the same slot (ValueStore).
+    //
+    // The array grows by segments of a fixed size and moves no entry, except
+    // at the end of a load that met a value node below one with a slot, or
+    // that leaves numbers without a value node whose slots it had assumed
+    // (Network::order_value_nodes). The entry of a value node that is gone
+    // holds two absent sides (adjacency_set::absent()) and stays in place
+    // until the store is emptied, as its record does (ValueStore::erase),
+    // and so does the entry of a value node of which a load read the text
+    // alone. An entry with one absent side is that of a value node of which
+    // a partial load read the other side alone, as in the node map. The
+    // array ends behind the last slot that was given an entry: the slots
+    // behind its end are those of value nodes whose adjacency the network
+    // was not given.
+    //
+    // An entry that is gone is made as one and moved into its place
+    // (absent_value_entry). A copy of it would be another thing: the copy of
+    // an absent side is an empty set like any other (adjacency_set::absent),
+    // so the copy of an entry that is gone is the entry of a value node that
+    // exists, with no edge on either side.
     using value_node_array = ankerl::unordered_dense::segmented_vector<node_entry>;
 
     class Network
@@ -743,6 +750,30 @@ namespace zelph::network
             return {_nodes.size(), _nodes.bucket_count(), _nodes.max_load_factor(), _load_reserved, _load_growths};
         }
 
+        // What the network keeps for its value nodes (ValueSlots): the slots
+        // it has given out, one for each value node it holds or held; the
+        // sequence numbers that stand at the slot that equals them, below
+        // which no number is missing; the blocks of the bitmap that leads
+        // every other number to its slot; and the lengths of the two arrays
+        // over the slots, the records of the value store and the entries of
+        // the adjacency. A network whose value nodes have every number from
+        // 0 onward has no block, and as many direct numbers as slots.
+        struct ValueNodeState
+        {
+            std::uint64_t slots   = 0;
+            std::uint64_t direct  = 0;
+            std::size_t   blocks  = 0;
+            std::size_t   records = 0;
+            std::size_t   entries = 0;
+        };
+        ValueNodeState value_node_state() const
+        {
+            if (!_values_awake.load(std::memory_order_acquire)) return {};
+            std::shared_lock<std::shared_mutex> lock_left(_smtx_left);
+            std::shared_lock<std::shared_mutex> lock_values(_smtx_values);
+            return {_values.slots().count(), _values.slots().direct(), _values.slots().blocks(), _values.records(), _value_nodes.size()};
+        }
+
         Node var()
         {
             std::unique_lock<std::shared_mutex> lock_left(_smtx_left);
@@ -985,8 +1016,8 @@ namespace zelph::network
         // The order of lock acquisition follows that of a removal, which
         // holds the adjacency locks when it reaches the store.
         //
-        // The adjacency of a value node lies in the array at its sequence
-        // number (value_node_array) and never in the node map: literal()
+        // The adjacency of a value node lies in the array at its slot
+        // (value_node_array) and never in the node map: literal()
         // gives a value node that it creates its entry there, a load gives
         // one to each value node whose adjacency it reads (load_left,
         // load_right), and none of the four functions that add an entry to
@@ -2297,21 +2328,35 @@ namespace zelph::network
         std::size_t _load_reserved{0};
         std::size_t _load_growths{0};
 
-        // See value_node_array. The array's size and the entries it marks
-        // as gone change solely when both adjacency locks are held
-        // exclusively, and a side's sets are updated under that side's
-        // lock, as for the node map. `_value_nodes_live` counts the entries
+        // See value_node_array. The array's size, the entries it marks as
+        // gone, and the slots of the value nodes, which the value store
+        // keeps (ValueStore::slots), change solely when both adjacency
+        // locks are held exclusively, and a side's sets are updated under
+        // that side's lock, as for the node map. `_value_direct` is the
+        // number of leading entries that stand at the sequence number of
+        // their node: the numbers below which none is missing, as far as
+        // the array reaches (note_value_slots). In a network whose value
+        // nodes have every number from 0 onward, that is every entry, and a
+        // lookup compares the number of a node with it and with nothing
+        // else. `_value_nodes_live` counts the entries
         // that are not gone, those with one side among them, which
         // _absent_left and _absent_right count beside those of the map, and
         // `_value_nodes_with_text` those among them whose literal the store
         // holds: every one of them, unless a load left texts of its file
         // unread (value_section).
         value_node_array _value_nodes;
+        std::uint64_t    _value_direct{0};
         std::size_t      _value_nodes_live{0};
         std::size_t      _value_nodes_with_text{0};
 
+        // The entries of the value nodes that a load met below one with a
+        // slot, each under the number of its node, until the end of the
+        // load puts them into the array (ValueSlots::Late,
+        // order_value_nodes). Empty outside a load.
+        ValueSlots::Late<node_entry> _late_value_nodes;
+
         // The entry of `n`: the node map's, or, for a value node, the one in
-        // the array at its sequence number, or null if neither holds it,
+        // the array at its slot, or null if neither holds it,
         // which is the case for a value node that is gone. Under the lock of
         // one side at least: every writer of the array holds both locks.
         //
@@ -2336,15 +2381,30 @@ namespace zelph::network
             return const_cast<node_entry*>(std::as_const(*this).entry_of(n));
         }
 
-        // The entry of the value node `n` in the array, or null if the
-        // array holds none at its sequence number or holds that of a node
-        // that is gone, which has two absent sides. An entry of which a
-        // partial load read one side is an entry, as in the node map.
+        // The entry of the value node `n` in the array, or null if its
+        // sequence number has no slot, if the array holds no entry at its
+        // slot, or if it holds that of a node that is gone, which has two
+        // absent sides. An entry of which a partial load read one side is an
+        // entry, as in the node map. A number below `_value_direct` is the
+        // slot itself; any other is led to its slot by the rank of the
+        // number (ValueSlots::slot_of), which answers none for a number
+        // that no value node of the network has.
         ZELPH_NOINLINE const node_entry* value_entry(const Node n) const
         {
             const std::uint64_t sequence = n & ValueStore::id_payload;
-            if (sequence >= _value_nodes.size()) return nullptr;
+            if (sequence >= _value_direct) return value_entry_behind_gap(sequence);
             const node_entry& entry = _value_nodes[static_cast<std::size_t>(sequence)];
+            return entry.left.is_absent() && entry.right.is_absent() ? nullptr : &entry;
+        }
+
+        // The same for a sequence number that is not below `_value_direct`,
+        // out of line: the lookup of a network without a gap pays for the
+        // comparison above and for nothing of the rank.
+        ZELPH_NOINLINE const node_entry* value_entry_behind_gap(const std::uint64_t sequence) const
+        {
+            const std::uint64_t slot = _values.slots().slot_of(sequence);
+            if (slot >= _value_nodes.size()) return nullptr;
+            const node_entry& entry = _value_nodes[static_cast<std::size_t>(slot)];
             return entry.left.is_absent() && entry.right.is_absent() ? nullptr : &entry;
         }
         node_entry* value_entry(const Node n)
@@ -2396,25 +2456,60 @@ namespace zelph::network
         }
 
         // Calls `f` with each value node, in the order of the sequence
-        // numbers: each entry with a left side, as exists() says. Under the
-        // left lock at least.
+        // numbers, which is that of the slots: each entry with a left side,
+        // as exists() says. Under the left lock at least.
         template <typename F>
         void for_each_value_node(F&& f) const
         {
-            for (std::size_t sequence = 0; sequence < _value_nodes.size(); ++sequence)
-                if (!_value_nodes[sequence].left.is_absent()) f(ValueStore::id_class | static_cast<Node>(sequence));
+            for (ValueSlots::Cursor value(_values.slots()); !value.done() && value.slot() < _value_nodes.size(); value.next())
+                if (!_value_nodes[static_cast<std::size_t>(value.slot())].left.is_absent()) f(ValueStore::id_class | static_cast<Node>(value.sequence()));
         }
 
-        // Gives the value node `id` its entry in the array, present and
-        // empty: the next one, unless a creation that failed took a
-        // sequence number without a node, whose entry is left gone. Under
-        // both locks, held exclusively.
+        // The entry at `slot`, which the array is extended to hold: the
+        // slots between its end and this one get entries that are gone,
+        // being those of value nodes whose adjacency the network was not
+        // given. Under both locks, held exclusively, or within a load.
+        node_entry& value_slot(const std::size_t slot)
+        {
+            if (_value_nodes.size() <= slot)
+            {
+                do
+                    _value_nodes.emplace_back(absent_value_entry());
+                while (_value_nodes.size() <= slot);
+                note_value_slots();
+            }
+            return _value_nodes[slot];
+        }
+
+        // An entry that is gone: two absent sides. It is to be moved into
+        // the place it takes, since a copy of it is the entry of a value
+        // node that exists (value_node_array).
+        static node_entry absent_value_entry()
+        {
+            return node_entry{adjacency_set::absent(), adjacency_set::absent()};
+        }
+
+        static bool is_absent_value_entry(const node_entry& entry)
+        {
+            return entry.left.is_absent() && entry.right.is_absent();
+        }
+
+        // Brings `_value_direct` up to date with the slots and with the
+        // size of the array, once the array has grown or the slots were put
+        // in order: the numbers below which none is missing grow only with
+        // a slot behind the end of the array. A count that lags behind
+        // sends a lookup the long way round, which answers the same.
+        void note_value_slots()
+        {
+            _value_direct = (std::min<std::uint64_t>)(_values.slots().direct(), _value_nodes.size());
+        }
+
+        // Gives the value node `id`, which the store has just taken, its
+        // entry in the array, present and empty, at the slot the store gave
+        // it: the one behind the last. Under both locks, held exclusively.
         void create_value_entry(const Node id)
         {
-            const auto sequence = static_cast<std::size_t>(id & ValueStore::id_payload);
-            while (_value_nodes.size() <= sequence)
-                _value_nodes.emplace_back(node_entry{adjacency_set::absent(), adjacency_set::absent()});
-            node_entry& entry = _value_nodes[sequence];
+            node_entry& entry = value_slot(static_cast<std::size_t>(_values.slot_of(id)));
             entry.left        = adjacency_set{};
             entry.right       = adjacency_set{};
             ++_value_nodes_live;
@@ -2449,7 +2544,7 @@ namespace zelph::network
         // keeps the second reading.
         //
         // A side of a value node goes into the array of value nodes, at the
-        // sequence number of the node, and the node map stays without it
+        // slot of the node, and the node map stays without it
         // (loaded_value_entry). The two counts of absent sides cover the
         // entries of the array as they cover those of the map.
         void load_left(const Node n, adjacency_set&& adj)
@@ -2511,14 +2606,19 @@ namespace zelph::network
             it->second.right = std::move(adj);
         }
 
-        // The entry in the array for the value node `n` of a file, which
-        // the array is extended to hold. The literal counter of the file
-        // bounds the ids of its value nodes (begin_value_load): an id of
-        // the class from the counter upward is refused, and so is every id
-        // of the class in a file whose header records no counter, which
-        // holds no value node. Without the bound, a single entry with a
-        // high sequence number would make the load allocate an entry for
-        // every number below it.
+        // The entry for the value node `n` of a file: the one in the array
+        // at the slot of the node, which is the one its value took, where
+        // the load read the value first, and the next one for a node above
+        // every other (ValueStore::take_slot); or, for a node that comes
+        // below one with a slot and has none, the entry that the load keeps
+        // under its number until its end (_late_value_nodes), which stays
+        // where it is until the next such node is entered.
+        // The literal counter of the file bounds the ids of its value nodes
+        // (begin_value_load): an id of the class from the counter upward is
+        // refused, and so is every id of the class in a file whose header
+        // records no counter, which holds no value node. The network numbers
+        // its value nodes on from the counter, so a node of the file from
+        // the counter upward would share its id with one created later.
         ZELPH_NOINLINE node_entry& loaded_value_entry(const Node n)
         {
             const std::uint64_t sequence = n & ValueStore::id_payload;
@@ -2532,9 +2632,10 @@ namespace zelph::network
                 throw std::runtime_error("The file holds node " + std::to_string(n) + ", whose id is of the class of value nodes (literals) with the sequence number "
                                          + std::to_string(sequence) + ", but its header gives " + std::to_string(counter)
                                          + " as the literal counter, below which every value node of a file lies.");
-            while (_value_nodes.size() <= sequence)
-                _value_nodes.emplace_back(node_entry{adjacency_set::absent(), adjacency_set::absent()});
-            return _value_nodes[static_cast<std::size_t>(sequence)];
+            const std::uint64_t slot = _values.take_slot(sequence);
+            if (slot != ValueSlots::none) return value_slot(static_cast<std::size_t>(slot));
+            return _late_value_nodes.obtain(sequence, []
+                                            { return absent_value_entry(); });
         }
 
         // Counts a value node whose entry a load has just made, and counts
@@ -2581,8 +2682,103 @@ namespace zelph::network
         // text if the graph holds its adjacency. Under the store's lock.
         void load_value(const Node id, const std::uint32_t datatype, const std::uint32_t tag, const std::string_view lexical)
         {
-            _values.load(id, datatype, tag, lexical);
-            if (value_entry(id) != nullptr) ++_value_nodes_with_text;
+            const std::uint64_t     slot  = _values.load(id, datatype, tag, lexical);
+            const node_entry* const entry = slot != ValueSlots::none ? (slot < _value_nodes.size() ? &_value_nodes[static_cast<std::size_t>(slot)] : nullptr)
+                                                                     : std::as_const(_late_value_nodes).find(id & ValueStore::id_payload);
+            if (entry != nullptr && !is_absent_value_entry(*entry)) ++_value_nodes_with_text;
+        }
+
+        // The array of the value nodes as the end of a load moves it
+        // (ValueSlots::order), with the entries of the late value nodes
+        // beside it. The array is extended as a load extends it, by entries
+        // that are gone (value_slot), and a slot that a value node without
+        // an entry takes gets two absent sides, made for it and not copied
+        // (value_node_array).
+        struct ValueNodeColumn
+        {
+            Network& network;
+
+            std::size_t size() const { return network._value_nodes.size(); }
+            bool        live(const std::size_t slot) const { return slot < network._value_nodes.size() && !is_absent_value_entry(network._value_nodes[slot]); }
+            static bool gone(const node_entry& entry) { return is_absent_value_entry(entry); }
+
+            // live() of the 64 slots from `first` onward, as bits.
+            std::uint64_t live_word(const std::size_t first) const
+            {
+                const std::size_t size = network._value_nodes.size();
+                if (first >= size) return 0;
+                const std::size_t here = (std::min<std::size_t>)(64, size - first);
+                std::uint64_t     bits = 0;
+                for (std::size_t i = 0; i < here; ++i)
+                    bits |= std::uint64_t{!is_absent_value_entry(network._value_nodes[first + i])} << i;
+                return bits;
+            }
+            void extend(const std::size_t size)
+            {
+                if (size != 0) network.value_slot(size - 1);
+            }
+            void truncate(const std::size_t size)
+            {
+                while (network._value_nodes.size() > size)
+                    network._value_nodes.pop_back();
+                network._value_nodes.shrink_to_fit();
+            }
+            void move(const std::size_t from, const std::size_t to) { network._value_nodes[to] = std::move(network._value_nodes[from]); }
+            void put(const std::size_t slot, node_entry& entry) { network._value_nodes[slot] = std::move(entry); }
+            void vacate(const std::size_t slot)
+            {
+                node_entry& entry = network._value_nodes[slot];
+                entry.left        = adjacency_set::absent();
+                entry.right       = adjacency_set::absent();
+            }
+            ValueSlots::Late<node_entry>& late() { return network._late_value_nodes; }
+        };
+
+        // Ends a load for the slots of the value nodes, once it has read
+        // what it reads (ValueSlots::order): the value nodes that came
+        // below one with a slot get theirs, in the order of the sequence
+        // numbers, or the slots that the load assumed for numbers it did
+        // not meet are closed, and the records of the store and the entries
+        // of the array move accordingly. Nothing moves after a load that
+        // was given its value nodes in ascending order, as the adjacency of
+        // a file and the values of a datatype give them, or that read a
+        // value for every number whose slot it assumed: such a load passes
+        // after one test. Called by a load, as the load fills the array,
+        // before anything walks the value nodes in the order of their
+        // numbers.
+        //
+        // An exception, which a lack of memory alone raises here, leaves the
+        // records or the entries at other slots than their nodes: the value
+        // nodes of the load are given up then, as after a load that was
+        // refused on its way.
+        void order_value_nodes()
+        {
+            if (!_values.unsettled() && _late_value_nodes.empty()) return;
+            try
+            {
+                std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
+                ValueNodeColumn                     entries{*this};
+                _values.order(entries);
+                note_value_slots();
+            }
+            catch (...)
+            {
+                // The value nodes go, and the sides that a partial load
+                // left absent in their entries leave the two counts with
+                // them: an entry with one side is counted there, wherever
+                // it stands by now.
+                const auto uncount = [this](const node_entry& entry)
+                {
+                    if (entry.left.is_absent() && !entry.right.is_absent()) --_absent_left;
+                    if (entry.right.is_absent() && !entry.left.is_absent()) --_absent_right;
+                };
+                for (const node_entry& entry : _value_nodes)
+                    uncount(entry);
+                _late_value_nodes.for_each(uncount);
+                clear_values();
+                note_refused_load();
+                throw;
+            }
         }
 
         // Called once a chunk of the value section has been read whole.
@@ -2875,7 +3071,9 @@ namespace zelph::network
             if (!_values_awake.load(std::memory_order_acquire)) return;
             std::unique_lock<std::shared_mutex> lock_values(_smtx_values);
             _values.clear();
-            _value_nodes           = value_node_array();
+            _value_nodes = value_node_array();
+            _late_value_nodes.clear();
+            _value_direct          = 0;
             _value_nodes_live      = 0;
             _value_nodes_with_text = 0;
             _values_awake.store(false, std::memory_order_release);

@@ -228,6 +228,11 @@ namespace
         // gives the .bin a value section of two chunks.
         bool with_values = false;
 
+        // A third value node between the two, which no statement holds and
+        // which .cleanup removes ahead of the save: the file then lacks the
+        // sequence number 1, between the numbers 0 and 2 of the two.
+        bool value_gap = false;
+
         // False for manifests that do not name the value section of their
         // .bin, as one written before the section existed does not.
         bool values_in_manifest = true;
@@ -268,11 +273,17 @@ gamma ~ beta
                 interactive.graph()->var();
             if (shape.with_values)
             {
-                auto* const graph  = interactive.graph();
-                paths.plain_value  = graph->literal("v", xsd_string);
+                auto* const graph = interactive.graph();
+                paths.plain_value = graph->literal("v", xsd_string);
+                if (shape.value_gap) graph->literal("held by nothing", xsd_string);
                 paths.number_value = graph->literal("1", xsd_integer);
                 graph->fact(graph->node("gamma"), graph->node("holds"), {paths.plain_value});
                 graph->fact(graph->node("gamma"), graph->node("counts"), {paths.number_value});
+                if (shape.value_gap)
+                {
+                    interactive.process(".cleanup");
+                    REQUIRE(graph->literal_count() == 2);
+                }
             }
             interactive.process(".save \"" + paths.bin.string() + "\"");
 
@@ -633,6 +644,79 @@ TEST_CASE("sharding: a manifest names the chunks of the value section, and value
             CHECK(any_event_contains(collector, "value chunks=2/2, route_requested=false, skip_payload=true"));
             CHECK(interactive.graph()->literal_count() == 0); });
     }
+
+    fs::remove_all(artifact.root);
+}
+
+// A manifest lists the chunks of a section with their places, in an order
+// that is its author's: the load reads them as they are listed, at the place
+// of each. Listed against the order of the file, the chunks of the value
+// section bring the value node of a later number ahead of that of an earlier
+// one, and with no adjacency read, nothing has given the slots of the two in
+// the order of their numbers before. Where the file holds a value for every
+// number below its counter, the load knows the slot of each number ahead of
+// the chunks. Where it lacks one, the value that comes below the other has
+// no slot until the load has read its chunks, and the load from a manifest
+// is to give it one then, as a load of the .bin does for the values of two
+// datatypes: a list of the value nodes, and a save of them, go by the order
+// of the slots.
+TEST_CASE("sharding: a manifest that lists the chunks of the value section against their order holds each literal under its id")
+{
+    ArtifactShape shape;
+    shape.with_values = true;
+    SUBCASE("of a file with a value for every number")
+    {
+    }
+    SUBCASE("of a file that lacks the number between the two")
+    {
+        shape.value_gap = true;
+    }
+    const auto artifact = build_artifact(artifact_root("values-order"), shape);
+    REQUIRE(artifact.sections.at("values").size() == 2);
+
+    // The manifest of the byte ranges, with the two chunks of the value
+    // section in the other order.
+    std::string       text  = read_file(artifact.seek_manifest);
+    const std::string open  = "\"values\": {\"chunks\": [";
+    const std::size_t begin = text.find(open);
+    REQUIRE(begin != std::string::npos);
+    const std::size_t first  = begin + open.size();
+    const std::size_t middle = text.find("}, {", first);
+    const std::size_t end    = text.find("}]", first);
+    REQUIRE(middle != std::string::npos);
+    REQUIRE(end != std::string::npos);
+    REQUIRE(middle < end);
+    const std::string chunk_0 = text.substr(first, middle + 1 - first);
+    const std::string chunk_1 = text.substr(middle + 3, end + 1 - (middle + 3));
+    REQUIRE(chunk_0.find("\"chunkIndex\": 0") != std::string::npos);
+    REQUIRE(chunk_1.find("\"chunkIndex\": 1") != std::string::npos);
+    text.replace(first, end + 1 - first, chunk_1 + ", " + chunk_0);
+    const fs::path reordered = artifact.root / "net.seek-reordered.json";
+    std::ofstream(reordered) << text;
+
+    with_fresh_session([&](auto& collector, auto& interactive)
+                       {
+        auto* const graph = interactive.graph();
+        interactive.process(".load-partial \"" + reordered.string() + "\" left=none right=none");
+        CHECK_FALSE(any_event_contains(collector, "falling back to sequential"));
+        CHECK(any_event_contains(collector, "value chunks=2/2"));
+
+        CHECK(graph->literal_count() == 2);
+        CHECK(graph->find_literal("v", xsd_string) == artifact.plain_value);
+        CHECK(graph->find_literal("1", xsd_integer) == artifact.number_value);
+        CHECK(graph->format(artifact.plain_value) == "\"v\"^^xsd:string");
+        CHECK(graph->format(artifact.number_value) == "\"1\"^^xsd:integer");
+
+        // The two numbers at the slots 0 and 1, which equal the numbers
+        // where none is missing, with the records of the two texts and no
+        // entry of the adjacency.
+        const auto state = graph->value_node_state();
+        CHECK(state.slots == 2);
+        CHECK(state.direct == (shape.value_gap ? 1 : 2));
+        CHECK(state.blocks == (shape.value_gap ? 1 : 0));
+        CHECK(state.records == 2);
+        CHECK(state.entries == 0);
+        CHECK((artifact.number_value - artifact.plain_value) == (shape.value_gap ? 2 : 1)); });
 
     fs::remove_all(artifact.root);
 }

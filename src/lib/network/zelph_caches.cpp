@@ -856,6 +856,11 @@ Network::NodeMapState Zelph::node_map_state() const
     return _pImpl->node_map_state();
 }
 
+Network::ValueNodeState Zelph::value_node_state() const
+{
+    return _pImpl->value_node_state();
+}
+
 bool Zelph::fact_stores_enabled() const
 {
     return _pImpl->_template_vars_mode.load(std::memory_order_acquire) != Impl::stores_disarmed

@@ -163,53 +163,58 @@ namespace zelph::network
         };
 
         // Each node: those of the node map in its sequence, then the value
-        // nodes in the sequence of their numbers (value_node_array). An
-        // entry of which a partial load read solely the right side is not
-        // considered a node, as exists() says (see node_entry), and neither
-        // is the entry of a value node that is gone.
+        // nodes in the sequence of their numbers, which is that of their
+        // slots in the array (value_node_array, ValueSlots). An entry of
+        // which a partial load read solely the right side is not considered
+        // a node, as exists() says (see node_entry), and neither is the
+        // entry of a value node that is gone.
         class AllNodeView
         {
         private:
             const node_map&         _nodes;
             const value_node_array& _values;
+            const ValueSlots&       _slots;
 
         public:
             class iterator
             {
             public:
-                iterator(node_map::const_iterator it, node_map::const_iterator end, const value_node_array& values, const std::size_t value)
+                iterator(node_map::const_iterator it, node_map::const_iterator end, const value_node_array& values, const ValueSlots::Cursor& value)
                     : _it(it), _end(end), _values(&values), _value(value) { skip_absent(); }
-                Node      operator*() const { return _it != _end ? _it->first : ValueStore::id_class | static_cast<Node>(_value); }
+                Node      operator*() const { return _it != _end ? _it->first : ValueStore::id_class | static_cast<Node>(_value.sequence()); }
                 iterator& operator++()
                 {
                     if (_it != _end)
                         ++_it;
                     else
-                        ++_value;
+                        _value.next();
                     skip_absent();
                     return *this;
                 }
-                bool operator==(const iterator& other) const { return _it == other._it && _value == other._value; }
+                bool operator==(const iterator& other) const { return _it == other._it && slot() == other.slot(); }
                 bool operator!=(const iterator& other) const { return !(*this == other); }
 
             private:
-                void skip_absent()
+                // The slot of the value node the iterator stands at, or none
+                // behind the last entry of the array.
+                std::uint64_t slot() const { return _value.done() || _value.slot() >= _values->size() ? ValueSlots::none : _value.slot(); }
+                void          skip_absent()
                 {
                     while (_it != _end && _it->second.left.is_absent())
                         ++_it;
                     if (_it != _end) return;
-                    while (_value < _values->size() && (*_values)[_value].left.is_absent())
-                        ++_value;
+                    while (slot() != ValueSlots::none && (*_values)[static_cast<std::size_t>(_value.slot())].left.is_absent())
+                        _value.next();
                 }
                 node_map::const_iterator _it;
                 node_map::const_iterator _end;
                 const value_node_array*  _values;
-                std::size_t              _value;
+                ValueSlots::Cursor       _value;
             };
 
-            AllNodeView(const node_map& nodes, const value_node_array& values) : _nodes(nodes), _values(values) {}
-            iterator begin() const { return {_nodes.begin(), _nodes.end(), _values, 0}; }
-            iterator end() const { return {_nodes.end(), _nodes.end(), _values, _values.size()}; }
+            AllNodeView(const node_map& nodes, const value_node_array& values, const ValueSlots& slots) : _nodes(nodes), _values(values), _slots(slots) {}
+            iterator begin() const { return {_nodes.begin(), _nodes.end(), _values, ValueSlots::Cursor(_slots)}; }
+            iterator end() const { return {_nodes.end(), _nodes.end(), _values, ValueSlots::Cursor(_slots, ValueSlots::none)}; }
             // Usage: for (auto it = view.begin(); it != view.end(); ++it) { Node nd = *it; }
         };
 
@@ -1149,6 +1154,10 @@ namespace zelph::network
         float                 node_map_load_factor() const;
         void                  set_node_map_load_factor(float factor) const;
         Network::NodeMapState node_map_state() const;
+
+        // The slots of the value nodes and the arrays over them
+        // (Network::ValueNodeState).
+        Network::ValueNodeState value_node_state() const;
 
         // The factor that `default` names for the command and for
         // zelph/node-map-load-factor: node_map_sizing::default_load_factor,

@@ -143,6 +143,30 @@ namespace zelph::network
         void        loadFromManifest(const std::string& manifest_path, const Zelph::BinChunkSelection& selection, const std::string& shard_root, const std::string& bin_path_hint, const bool skip_payload);
         void        saveToFile(const std::string& filename, const ankerl::unordered_dense::set<Node>* const keep = nullptr) const;
 
+        // Ends a load for the value nodes, however the load ends: their
+        // slots are put in the order of the sequence numbers
+        // (Network::order_value_nodes), also where the load is refused on
+        // its way, since what it had read by then stays in the graph. A
+        // load that goes through has done so by itself, ahead of what it
+        // says about its value nodes, and the guard finds nothing to do; a
+        // failure here, in a load that is failing already, has given the
+        // value nodes up and is not reported a second time.
+        struct ValueOrderGuard
+        {
+            Impl& impl;
+
+            ~ValueOrderGuard()
+            {
+                try
+                {
+                    impl.order_value_nodes();
+                }
+                catch (...)
+                {
+                }
+            }
+        };
+
         // What a save writes of the value store: the literal counter for
         // the header, and the layout of the value section.
         struct ValuePlan

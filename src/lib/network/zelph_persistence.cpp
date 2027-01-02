@@ -1320,6 +1320,7 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
     }
 
     clear_loaded_state();
+    const ValueOrderGuard order_guard{*this};
     _names_loaded_partially.store(skip_payload
                                       || (nameOfNodeSelectionPtr != nullptr && nameOfNodeSelection.size() != nameOfNodeChunkCount)
                                       || (nodeOfNameSelectionPtr != nullptr && nodeOfNameSelection.size() != nodeOfNameChunkCount),
@@ -1569,6 +1570,7 @@ void Zelph::Impl::loadFromManifest(const std::string& manifest_path, const Zelph
             }
         }
     }
+    order_value_nodes();
     report_loaded_values();
 
     io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "String pool size after partial load: " << _string_pool.size();
@@ -2066,9 +2068,12 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
         {
             if (kept(nd) && !(entry.*side).is_absent()) ++n;
         }
-        for (size_t sequence = 0; sequence < _value_nodes.size(); ++sequence)
+        for (ValueSlots::Cursor value(_values.slots()); !value.done() && value.slot() < _value_nodes.size(); value.skip_run())
         {
-            if (kept(ValueStore::id_class | static_cast<Node>(sequence)) && !(_value_nodes[sequence].*side).is_absent()) ++n;
+            for (std::uint64_t slot = value.slot(), sequence = value.sequence(), end = value.run_end(_value_nodes.size()); slot < end; ++slot, ++sequence)
+            {
+                if (!(_value_nodes[static_cast<size_t>(slot)].*side).is_absent() && kept(ValueStore::id_class | static_cast<Node>(sequence))) ++n;
+            }
         }
         return n;
     };
@@ -2136,14 +2141,21 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
 
     // Chunk one side of the adjacency: the entries of the node map in its
     // order, then those of the value nodes in the order of their sequence
-    // numbers, each as far as it holds the side and the filter keeps it. The
+    // numbers, which is that of their slots in the array, each as far as it
+    // holds the side and the filter keeps it. The
     // value nodes come last in both sections, which is what lets a load
     // leave them out of the reserve of the node map
     // (node_map_sizing::without_value_nodes).
     const auto write_side = [&](const DirectoryPosition position, const char* const which, adjacency_set node_entry::* const side, const size_t sideKept, const size_t sideChunkCount)
     {
-        auto   mapIt    = _nodes.begin();
-        size_t sequence = 0;
+        auto               mapIt = _nodes.begin();
+        ValueSlots::Cursor value(_values.slots());
+        // The run of value nodes that the walk has handed out, from the
+        // slot `slot` up to `end`: the number of a value node in it is its
+        // slot and `ahead`, the numbers without a slot below it.
+        std::uint64_t slot  = 0;
+        std::uint64_t end   = 0;
+        std::uint64_t ahead = 0;
         // The next entry of the side: the node and its adjacency.
         const auto next = [&]() -> std::pair<Node, const adjacency_set*>
         {
@@ -2154,11 +2166,22 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
                 ++mapIt;
                 return entry;
             }
-            for (; sequence < _value_nodes.size(); ++sequence)
+            for (;;)
             {
-                const Node value = ValueStore::id_class | static_cast<Node>(sequence);
-                if (!kept(value) || (_value_nodes[sequence].*side).is_absent()) continue;
-                return {value, &(_value_nodes[sequence++].*side)};
+                for (; slot < end; ++slot)
+                {
+                    const adjacency_set& adjacency = _value_nodes[static_cast<size_t>(slot)].*side;
+                    if (adjacency.is_absent()) continue;
+                    const Node node = ValueStore::id_class | static_cast<Node>(slot + ahead);
+                    if (!kept(node)) continue;
+                    ++slot;
+                    return {node, &adjacency};
+                }
+                if (value.done() || value.slot() >= _value_nodes.size()) break;
+                slot  = value.slot();
+                end   = value.run_end(_value_nodes.size());
+                ahead = value.sequence() - slot;
+                value.skip_run();
             }
             throw std::logic_error(std::string("Saving: the ") + which + " section holds fewer entries than were counted for it");
         };
@@ -2353,17 +2376,17 @@ void Zelph::Impl::saveToFile(const std::string& filename, const ankerl::unordere
 
             std::uint64_t written = 0;
             size_t        entered = 0;
-            walk.values(chunkIdx, [&](const std::uint64_t sequence)
+            walk.values(chunkIdx, [&](const std::uint64_t sequence, const auto& value)
                         {
                 nodes.set(static_cast<::capnp::uint>(entered), ValueStore::id_class | static_cast<Node>(sequence));
-                _values.lexical_pieces(sequence, [&](const std::string_view piece)
-                                       {
+                value.lexical_pieces([&](const std::string_view piece)
+                                     {
                     std::memcpy(text.begin() + written, piece.data(), piece.size());
                     written += piece.size(); });
                 ends.set(static_cast<::capnp::uint>(entered), static_cast<std::uint32_t>(written));
                 if (tagged)
                 {
-                    const std::uint32_t tag      = _values.tag_of(sequence);
+                    const std::uint32_t tag      = value.tag();
                     const auto [position, fresh] = positionOfTag.try_emplace(tag, static_cast<std::uint32_t>(chunkTags.size()));
                     if (fresh) chunkTags.push_back(tag);
                     tagOf.set(static_cast<::capnp::uint>(entered), position->second);
@@ -2493,6 +2516,7 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         // of the file being retained in the graph.
         clear_loaded_state();
         state_cleared = true;
+        const ValueOrderGuard order_guard{*this};
         loadSmallData(impl);
         // The node map takes every node stored in the chunks, as recorded by
         // the directory; a file lacking a directory allows it to expand
@@ -2521,6 +2545,7 @@ bool Zelph::Impl::loadFromFile(const std::string& filename, bool& negation_condi
         loadNodeOfNameChunks(bufferedInput, options, nodeOfNameChunkCount);
         loadAnnotationChunks(bufferedInput, options, annotationChunkCount);
         loadValueChunks(bufferedInput, options, valueChunkCount);
+        order_value_nodes();
         report_loaded_values();
         _loaded_view = false;
 
@@ -2642,6 +2667,7 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
 
         clear_loaded_state();
         state_cleared = true;
+        const ValueOrderGuard order_guard{*this};
         _names_loaded_partially.store(skip_payload
                                           || (nameOfNodeSelectorPtr != nullptr && nameOfNodeSelector.size() != nameOfNodeChunkCount)
                                           || (nodeOfNameSelectorPtr != nullptr && nodeOfNameSelector.size() != nodeOfNameChunkCount),
@@ -2714,6 +2740,7 @@ void Zelph::Impl::loadFromFile(const std::string& filename, const Zelph::BinChun
             skipAnnotationChunks(bufferedInput, options, annotationChunkCount);
             loadValueChunks(bufferedInput, options, valueChunkCount, valuesSelectorPtr);
         }
+        order_value_nodes();
         report_loaded_values();
 
         io::OutputStream(_output, io::OutputChannel::Diagnostic, true) << "String pool size after partial load: " << _string_pool.size();

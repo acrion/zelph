@@ -2693,7 +2693,7 @@ bool Zelph::holds_only_core() const
 
 Zelph::AllNodeView Zelph::get_all_nodes_view() const
 {
-    return AllNodeView(_pImpl->_nodes, _pImpl->_value_nodes);
+    return AllNodeView(_pImpl->_nodes, _pImpl->_value_nodes, _pImpl->_values.slots());
 }
 
 Zelph::LangNodeView Zelph::get_lang_nodes_view(const std::string& lang) const
